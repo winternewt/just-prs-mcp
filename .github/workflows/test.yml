@@ -1,0 +1,62 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deterministic:
+    name: Deterministic checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest -m "not integration"
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pyright
+
+  agent:
+    name: OpenRouter MCP agent checks
+    runs-on: ubuntu-latest
+    env:
+      PRS_MCP_AGENT_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      PRS_MCP_AGENT_MODEL_ID: z-ai/glm-5.2
+      PRS_MCP_AGENT_BASE_URL: https://openrouter.ai/api/v1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest -m "integration and not slow"
+
+  slow-agent:
+    name: OpenRouter genome and chart checks
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PRS_MCP_AGENT_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      PRS_MCP_AGENT_MODEL_ID: z-ai/glm-5.2
+      PRS_MCP_AGENT_BASE_URL: https://openrouter.ai/api/v1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest -m "integration and slow"

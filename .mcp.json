@@ -1,8 +1,9 @@
 {
   "mcpServers": {
     "just-prs": {
-      "command": "uv",
-      "args": ["run", "just-prs-mcp", "stdio"],
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["just-prs-mcp@0.2.0", "stdio"],
       "env": {
         "PRS_MCP_MODE": "essentials"
       }

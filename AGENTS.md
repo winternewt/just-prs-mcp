@@ -43,6 +43,7 @@ uv run just-prs-mcp stdio            # run over stdio
 uv run just-prs-mcp stdio --mode extended   # full surface
 uv run just-prs-mcp http --port 3011 # run over HTTP
 uv run fastmcp dev fastmcp.json      # MCP Inspector (interactive)
+uv run pack plugin                   # minimal Cowork/Code plugin ZIP
 ```
 
 `just <recipe>` wraps all of the above if `just` is installed.
@@ -56,6 +57,8 @@ uv run fastmcp dev fastmcp.json      # MCP Inspector (interactive)
   Typer CLI + graceful shutdown live here too.
 - `src/just_prs_mcp/settings.py` — `pydantic-settings` (`PRS_MCP_*`); all fields
   default, so the server **never** requires env at boot.
+- `src/just_prs_mcp/plugin_package.py` — deterministic minimal plugin ZIP builder;
+  packages only Claude metadata, skills, README, and license (never the checkout).
 - `src/just_prs_mcp/client.py` — shared construction of `PRSCatalog` /
   `PGSCatalogClient` (honoring the configured cache dir + genome build) and small
   polars→dict adapters. **Use these helpers; don't construct just-prs objects ad hoc.**
@@ -124,7 +127,7 @@ client→server VCF upload/fetch tool — see dogfooding F24 (privacy/compliance
   → return `OpResult(success=False)` (or a clear `ToolError` for `pgenlib`).
 - Server-side logs use stdlib `logging` and **must** go to stderr
   (`logging_setup.py`); client-facing messages use `ctx.info`/`ctx.report_progress`.
-- Pin to the **installed** just-prs API (currently 0.4.12) — verify signatures
+- Pin to the **installed** just-prs API (currently 0.7.6) — verify signatures
   against the installed wheel, not an unpublished source tree (they can diverge
   under the same version number). E.g. `PRSCatalog.compute_prs_batch` returns a
   `PRSBatchResult` and accepts `genotypes_lf`.
@@ -175,5 +178,6 @@ single `F#` may appear in two files (wrapper-resolved *and* its upstream remaind
 ## Optional extras
 
 - **Reference / pgen**: `uv sync --extra reference` (pgenlib; Linux/WSL only).
-- **Smithery deploy**: `uv sync --extra smithery` (see `pyproject.toml`
-  `[tool.smithery]` and `smithery.yaml`).
+- **Smithery deploy**: follow https://smithery.ai/docs/build/publish — needs
+  `smithery.yaml` (`runtime: python`) + `[tool.smithery].server` in
+  `pyproject.toml`. Local: `uv run smithery dev` / `uv run start`.

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "just-prs",
+  "displayName": "just-prs: Polygenic Risk Scores",
+  "version": "0.2.0",
+  "description": "Search the PGS Catalog, compute polygenic risk scores, and produce evidence-aware trait interpretations.",
+  "author": {
+    "name": "Anton Kulaga"
+  },
+  "homepage": "https://github.com/dna-seq/just-prs-mcp",
+  "repository": "https://github.com/dna-seq/just-prs-mcp",
+  "license": "MIT",
+  "keywords": [
+    "genomics",
+    "polygenic-risk-score",
+    "PGS Catalog",
+    "bioinformatics"
+  ],
+  "skills": "./.claude/skills/"
+}

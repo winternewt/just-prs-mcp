@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
 
 from just_prs_mcp.models import TraitPRSReport, TraitScoreRow
@@ -106,7 +103,10 @@ async def test_compare_genomes_multiple_traits(essentials_client, tmp_path):
     for genome, dvt_pct, iq_pct in [("anton", 72.0, 65.0), ("livia", 45.0, 78.0)]:
         r_dvt = _make_report(genome, trait_id="EFO_0001645", label="DVT", percentile=dvt_pct)
         r_iq = _make_report(
-            genome, trait_id="EFO_0004337", label="intelligence", percentile=iq_pct,
+            genome,
+            trait_id="EFO_0004337",
+            label="intelligence",
+            percentile=iq_pct,
             pgs_id="PGS000777",
         )
         (tmp_path / f"{genome}_dvt.json").write_text(r_dvt.model_dump_json(indent=2))
@@ -119,7 +119,8 @@ async def test_compare_genomes_multiple_traits(essentials_client, tmp_path):
         str(tmp_path / "livia_iq.json"),
     ]
     result = await essentials_client.call_tool(
-        "compare_genomes", {"result_paths": paths},
+        "compare_genomes",
+        {"result_paths": paths},
     )
 
     comp = result.data
@@ -136,5 +137,6 @@ async def test_compare_genomes_rejects_single_path(essentials_client, tmp_path):
 
     with pytest.raises(Exception, match="at least 2"):
         await essentials_client.call_tool(
-            "compare_genomes", {"result_paths": [str(p)]},
+            "compare_genomes",
+            {"result_paths": [str(p)]},
         )

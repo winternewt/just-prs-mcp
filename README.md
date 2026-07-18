@@ -1,148 +1,122 @@
-# just-prs-mcp: Polygenic Risk Scores for AI Agents
+# just-prs-mcp: Conversational and Programmatic Polygenic Risk Scores
 
 [![PyPI version](https://badge.fury.io/py/just-prs-mcp.svg)](https://pypi.org/project/just-prs-mcp/)
 [![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
+[![Claude Plugin](https://img.shields.io/badge/Claude-Plugin-d97706?logo=anthropic&logoColor=white)](#claude-plugin)
+[![MCP](https://img.shields.io/badge/MCP-Claude%20%7C%20Cursor%20%7C%20Codex-blueviolet.svg)](#connect-claude-cursor-or-another-mcp-client)
+[![BioContextAI Registry](https://img.shields.io/badge/BioContextAI-Registry-0b7285.svg)](https://biocontext.ai/registry/dna-seq/just-prs-mcp)
+[![Core library](https://img.shields.io/badge/core-just--prs-2ea44f.svg)](https://github.com/dna-seq/just-prs)
 [![Research use only](https://img.shields.io/badge/use-research%20only-orange.svg)](#research-use-only)
 [![Not medical advice](https://img.shields.io/badge/medical-not%20advice-red.svg)](#research-use-only)
-[![MCP server](https://img.shields.io/badge/MCP-Claude%20%7C%20Cursor%20%7C%20Codex-blueviolet.svg)](#using-with-claude-cursor-codex-antigravity-or-other-agents)
-[![FastMCP](https://img.shields.io/badge/FastMCP-server-2ea44f.svg)](https://gofastmcp.com)
 
-An [MCP](https://modelcontextprotocol.io/) server that gives Claude Code, Cursor,
-Codex, Antigravity, and other AI agents access to the
-**[just-prs](https://github.com/antonkulaga/just-prs)** toolbox — 5,000+
-published polygenic scoring models from the
-[PGS Catalog](https://www.pgscatalog.org/), VCF normalization, PRS computation,
-population percentiles, absolute-risk estimation, cross-genome comparison, and
-quality assessment. Ask an agent in plain language; it calls the right tools and
-explains the results.
+`just-prs-mcp` brings the
+**[just-prs](https://github.com/dna-seq/just-prs) bioinformatics toolbox** into
+Claude, Cursor, Codex, and any other
+[Model Context Protocol](https://modelcontextprotocol.io/) client. It exposes
+typed tools for searching **5,000+ published polygenic scoring models**,
+normalizing VCF and consumer-array data, computing PRS, comparing results with
+reference populations, estimating absolute risk, and assessing result quality.
 
-Source: [github.com/dna-seq/just-prs-mcp](https://github.com/dna-seq/just-prs-mcp).
-Built on **uv + [FastMCP](https://gofastmcp.com)**.
+It is useful whether you are:
 
-> Coding agents: start with [AGENTS.md](./AGENTS.md).
+- a **bioinformatician** adding reproducible PRS operations to an MCP-enabled
+  research environment;
+- a **researcher or analyst** who wants to inspect models and evidence through a
+  conversational interface;
+- a **Claude or Cursor user** who wants to analyze a local genome without
+  writing a pipeline; or
+- a **developer** embedding PRS tools in an agent, application, or internal
+  system.
 
-## What Can You Ask an Agent To Do?
+The server runs locally by default, needs no API key, and does not upload your
+genome. The underlying scoring, catalog, and reference-panel logic remains in
+`just-prs`; this repository provides the MCP tools, Claude plugin, packaging,
+prompts, and guided interpretation workflows.
 
+The server is published in the
+[BioContextAI Registry](https://biocontext.ai/registry/dna-seq/just-prs-mcp), a
+community registry for agentic biomedical systems, where researchers can
+discover its scientific scope, supported features, and registry metadata.
+
+## See the evidence, not just a score
+
+![Trait-level PRS report showing model percentiles, match rates, quality, and a consensus reference curve](images/intelligence.jpg)
+
+Instead of hiding uncertainty behind one number, the server gives clients the
+evidence needed to judge a result: PGS IDs, variant-match rates, model quality,
+reference population, percentiles, absolute-risk context, and agreement or
+conflict across models for the same trait.
+
+## How it fits into your workflow
+
+```mermaid
+flowchart LR
+    U["Researcher, bioinformatician,<br/>or genome owner"]
+    C["Claude · Cursor · Codex<br/>or another MCP client"]
+    M["just-prs-mcp<br/>typed tools + prompts + skill"]
+    J["just-prs<br/>scoring and catalog engine"]
+    V["Local VCF / array"]
+    P["PGS Catalog metadata<br/>and reference distributions"]
+
+    U --> C --> M --> J
+    V --> J
+    P --> J
+    J --> M --> C
 ```
-"Download Anton's public genome, normalize it, and compute a type 2 diabetes PRS."
 
-"Search the PGS Catalog for breast cancer scores and show the best-performing ones."
+| Use case | Recommended interface |
+|---|---|
+| Ask questions and receive an evidence-aware interpretation | [Claude plugin](#claude-plugin) |
+| Add structured PRS tools to Claude, Cursor, Codex, or an internal system | [MCP server](#connect-claude-cursor-or-another-mcp-client) |
+| Build scripts, notebooks, pipelines, or a browser UI directly | [just-prs](https://github.com/dna-seq/just-prs) |
+| Evaluate quickly without personal genomic data | [Public test genomes](#test-genomes-quick-play) |
 
-"Score both Anton's and Livia's genomes for DVT and intelligence, then compare them."
+## What can you do with it?
 
-"Compute PRS for this local VCF and explain the percentile and absolute risk."
+```text
+"Search the PGS Catalog for type 2 diabetes models and explain which are best supported."
 
-"List all genomes I've already normalized and score the latest one for longevity."
+"Normalize this local VCF, compute PRS for coronary artery disease, and report
+the match rate, percentile, reference population, and absolute-risk context."
+
+"Run every suitable model for this trait and show where the models agree or conflict."
+
+"Compare the same trait across Anton's and Livia's public genomes."
+
+"List the available reference panels and score these PGS IDs in a batch."
 ```
 
-### What is a PRS?
+The client chooses the tools and preserves the provenance of the result. You can
+also call every tool directly from your own MCP application.
 
-Many traits and common diseases — type 2 diabetes, coronary artery disease,
-height, longevity — are **polygenic**: influenced by thousands of small genetic
-effects rather than one single gene. A Polygenic Risk Score (PRS) adds those
-effects together and places the result relative to a reference population. It is
-not a diagnosis, but it can help visualize inherited predisposition and, where
-enough evidence exists, translate a percentile into an absolute-risk estimate.
+## Connect Claude, Cursor, or another MCP client
 
-### What is MCP?
+Local use requires [uv](https://docs.astral.sh/uv/). `uvx` creates an isolated
+environment for the published package, so there is no repository clone or
+project-level installation step.
 
-The [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) is an open
-standard that lets AI assistants call external tools. This server exposes PRS
-computation as MCP tools so any compatible agent — Claude Code, Cursor, Codex,
-Antigravity, or others — can search the PGS Catalog, normalize genomes, compute
-scores, and interpret results, all from a natural-language conversation. No
-genomics expertise required to get started; the agent handles the workflow.
+### Claude Code
 
-## Contents
-
-- [What Can You Ask an Agent To Do?](#what-can-you-ask-an-agent-to-do)
-- [Quickstart](#quickstart)
-- [Using with Claude, Cursor, Codex, Antigravity, or other agents](#using-with-claude-cursor-codex-antigravity-or-other-agents)
-- [Test Genomes (Quick Play)](#test-genomes-quick-play)
-- [Tools](#tools)
-- [Prompts and Resources](#prompts-and-resources)
-- [Typical Agent Workflow](#typical-agent-workflow)
-- [Modes](#modes)
-- [Configuration](#configuration)
-- [Methodology](#methodology)
-- [Research Use Only](#research-use-only)
-- [Deployment](#deployment)
-- [Project Layout](#project-layout)
-- [License](#license)
-
-## Quickstart
-
-Requires Python >= 3.13 and [uv](https://docs.astral.sh/uv/).
+Add the MCP server:
 
 ```bash
-# Install
-uv sync                                    # deps (incl. dev)
-uv sync --extra reference                  # + pgenlib for reference/pgen tools (Linux/WSL)
-
-# Run
-uv run just-prs-mcp stdio                 # stdio transport (for MCP clients)
-uv run just-prs-mcp stdio --mode extended  # expose the full tool surface
-uv run just-prs-mcp http                   # HTTP transport (default :3011)
-uv run fastmcp dev fastmcp.json            # MCP Inspector (interactive UI)
-
-# Test
-uv run pytest                              # all in-memory, no network needed
-uv run ruff check .                        # lint
-uv run pyright                             # type-check
+claude mcp add just-prs -- uvx just-prs-mcp@latest stdio
+claude mcp list
 ```
 
-The server **boots with no environment configured** — no API keys, no cache
-directory, no database. Every setting is optional.
-
-## Using with Claude, Cursor, Codex, Antigravity, or other agents
-
-### Hosted server — nothing to install
-
-A public instance is hosted at **`https://just-prs-mcp.just-dna.life/mcp`** (HTTP
-transport). Point any MCP client at it — no Python, no `uvx`, no local cache.
-
-**Claude Code:**
+Use a pinned version in reproducible research environments:
 
 ```bash
-claude mcp add --transport http just-prs https://just-prs-mcp.just-dna.life/mcp
+claude mcp add just-prs -- uvx just-prs-mcp@0.2.0 stdio
 ```
 
-**Cursor / Claude Desktop / other `mcpServers` JSON:**
+For the MCP server plus the bundled trait-interpretation skill, use the
+[Claude plugin](#claude-plugin).
 
-```json
-{
-  "mcpServers": {
-    "just-prs": {
-      "type": "http",
-      "url": "https://just-prs-mcp.just-dna.life/mcp"
-    }
-  }
-}
-```
+### Cursor
 
-> **Hosted instance only serves the two built-in sample genomes.** Computation
-> tools take **server-side** file paths, and the hosted server provides **no
-> upload or fetch path for your own VCF** — by design, to avoid persisting
-> personal genomic data on a remote host. You can therefore only score the
-> pre-loaded public samples — **Anton Kulaga** (`sample="anton"`) and **Livia
-> Zaharia** (`sample="livia"`) — via `download_sample_genome`. To analyze **your
-> own** genome, run the server **locally** (below) against your own filesystem.
-
-### Published package — no clone needed
-
-The server is on [PyPI](https://pypi.org/project/just-prs-mcp/), so any MCP
-client can launch it with [`uvx`](https://docs.astral.sh/uv/) — no clone or
-install step needed.
-
-**Claude Code:**
-
-```bash
-claude mcp add just-prs -- uvx just-prs-mcp@latest stdio   # always newest
-claude mcp add just-prs -- uvx just-prs-mcp@0.1.2 stdio    # pinned (reproducible)
-claude mcp list                                             # → just-prs ... ✔ Connected
-```
-
-**Cursor** (`.cursor/mcp.json` in your project or user MCP config):
+Add to `.cursor/mcp.json` (project) or your user MCP config
+([Cursor MCP docs](https://cursor.com/docs/mcp)):
 
 ```json
 {
@@ -156,7 +130,9 @@ claude mcp list                                             # → just-prs ... �
 }
 ```
 
-**Codex** (`~/.codex/config.toml`):
+### Codex
+
+In `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.just-prs]
@@ -164,22 +140,77 @@ command = "uvx"
 args = ["just-prs-mcp@latest", "stdio"]
 ```
 
-**Antigravity** or another MCP-capable assistant: add the same server command
-in its MCP settings — `uvx just-prs-mcp@latest stdio`.
+### Other MCP clients and internal systems
 
-> **Version pinning.** `uvx` caches the first version it resolves for a bare
-> name, so `uvx just-prs-mcp` keeps running that cached build. Use `@latest`
-> to always fetch the newest, or `@<version>` to pin. A bare name is the worst
-> of both — avoid it.
+Use the same local stdio process:
 
-Use `--mode extended` (or `PRS_MCP_MODE=extended`) to expose the full tool
-surface including batch downloads, HuggingFace upload, prevalence priors,
-multi-method absolute risk, and reference-panel scoring.
+```json
+{
+  "command": "uvx",
+  "args": ["just-prs-mcp@latest", "stdio"],
+  "env": {
+    "PRS_MCP_MODE": "essentials"
+  }
+}
+```
+
+The server is built with [FastMCP](https://gofastmcp.com) and returns structured
+Pydantic outputs, so it can be used interactively or orchestrated by your own
+MCP client.
+
+### Claude plugin
+
+The repository is also packaged as a **Claude Code / Cowork plugin**.
+[`.claude-plugin/plugin.json`](./.claude-plugin/plugin.json) registers the
+`prs-trait-interpretation` skill, while [`.mcp.json`](./.mcp.json) launches the
+MCP server through `uvx`. The skill guides Claude through model selection,
+quality filtering, percentile interpretation, model agreement, and research-use
+caveats rather than treating the first available score as definitive.
+
+Use it directly from a checkout:
+
+```bash
+claude plugin validate .
+claude --plugin-dir .
+```
+
+Or build the minimal ZIP for manual upload in Claude Desktop / Cowork:
+
+```bash
+uv run pack plugin
+# dist/just-prs-claude-plugin-<version>.zip
+```
+
+The ZIP contains only the plugin manifest, MCP configuration, skill, README, and
+license. See the official
+[Claude plugin documentation](https://code.claude.com/docs/en/plugins).
+
+### Claude Desktop (`.mcpb` extension)
+
+If you only need the MCP tools, package a Claude Desktop extension:
+
+```bash
+uv run pack mcpb
+# dist/just-prs-mcp-<version>.mcpb
+```
+
+Double-click the `.mcpb` or drag it into Claude Desktop. The extension still
+runs the server locally. Metadata and configurable options are declared in
+[`manifest.json`](./manifest.json).
+
+### Version pinning tip
+
+`uvx` caches the first version it resolves for a bare package name. Prefer
+`just-prs-mcp@latest` or `just-prs-mcp@<version>` — avoid the bare name.
+
+Use `--mode extended` or `PRS_MCP_MODE=extended` for bulk downloads, HuggingFace
+upload, prevalence priors, multi-method absolute risk, and reference-panel
+scoring.
 
 ### From a clone (development)
 
-The repo's `.mcp.json` launches the working tree via `uv run just-prs-mcp stdio`.
-Codex equivalent:
+The plugin's `.mcp.json` launches the pinned PyPI release. To run the working
+tree while developing:
 
 ```toml
 [mcp_servers.just-prs]
@@ -187,26 +218,80 @@ command = "uv"
 args = ["run", "just-prs-mcp", "stdio"]
 ```
 
-## Test Genomes (Quick Play)
+## What is a PRS?
 
-Two public whole-genome sequencing (WGS) datasets from the
-[just-dna-lite](https://github.com/dna-seq/just-dna-lite) project are built in,
-so you (and your AI agent) can try PRS computation without needing your own
-genomic data:
+Many traits and common diseases — type 2 diabetes, coronary artery disease,
+height, longevity — are **polygenic**: influenced by thousands of small genetic
+effects. A Polygenic Risk Score adds those effects and places the result
+relative to a reference population. It is not a diagnosis; it can visualize
+inherited predisposition and, where evidence allows, translate a percentile into
+an absolute-risk estimate.
 
-| Sample | Zenodo | VCF | Size | License | Tool parameter |
-|--------|--------|-----|------|---------|----------------|
-| Anton Kulaga | [18370498](https://zenodo.org/records/18370498) | `antonkulaga.vcf` | ~482 MB | CC0 (public domain) | `sample="anton"` |
+## What is MCP?
+
+The [Model Context Protocol](https://modelcontextprotocol.io/) lets AI assistants
+and applications call external tools through a shared protocol. Here, MCP turns
+the `just-prs` Python API into discoverable, typed operations with structured
+inputs and outputs. A chat client can use them conversationally; a
+bioinformatics platform can orchestrate the same operations programmatically.
+
+## Contents
+
+- [See the evidence, not just a score](#see-the-evidence-not-just-a-score)
+- [How it fits into your workflow](#how-it-fits-into-your-workflow)
+- [What can you do with it?](#what-can-you-do-with-it)
+- [Connect Claude, Cursor, or another MCP client](#connect-claude-cursor-or-another-mcp-client)
+- [What is a PRS?](#what-is-a-prs)
+- [What is MCP?](#what-is-mcp)
+- [Quickstart (developers)](#quickstart-developers)
+- [Test genomes (quick play)](#test-genomes-quick-play)
+- [Tools](#tools)
+- [Prompts and resources](#prompts-and-resources)
+- [Typical MCP workflow](#typical-mcp-workflow)
+- [Modes](#modes)
+- [Configuration](#configuration)
+- [Methodology](#methodology)
+- [Research use only](#research-use-only)
+- [Privacy](#privacy)
+- [Deployment](#deployment)
+- [Project layout](#project-layout)
+- [License](#license)
+
+## Quickstart (developers)
+
+```bash
+uv sync                                    # deps (incl. dev)
+uv sync --extra reference                  # + pgenlib (Linux/WSL)
+
+uv run just-prs-mcp stdio                  # stdio for MCP clients
+uv run just-prs-mcp stdio --mode extended  # full tool surface
+uv run just-prs-mcp http                   # HTTP (default :3011)
+uv run fastmcp dev fastmcp.json            # MCP Inspector
+
+uv run pytest
+uv run ruff check .
+uv run pyright
+```
+
+The server **boots with no environment configured** — every setting is optional.
+
+## Test genomes (quick play)
+
+Two public WGS datasets from
+[just-dna-lite](https://github.com/dna-seq/just-dna-lite) are built in:
+
+| Sample | Zenodo | VCF | Size | License | Parameter |
+|--------|--------|-----|------|---------|-----------|
+| Anton Kulaga | [18370498](https://zenodo.org/records/18370498) | `antonkulaga.vcf` | ~482 MB | CC0 | `sample="anton"` |
 | Livia Zaharia | [19487816](https://zenodo.org/records/19487816) | `SIMHIFQTILQ.hard-filtered.vcf.gz` | ~349 MB | CC-BY-4.0 | `sample="livia"` |
-
-Just ask your agent:
 
 ```
 "Download Anton's sample genome, normalize it, and compute the PRS for type 2 diabetes."
 ```
 
-Under the hood, the agent calls `download_sample_genome` → `normalize_vcf` →
-`compute_prs_by_trait` → `percentile` → `absolute_risk`.
+Typical tool chain: `download_sample_genome` → (auto-normalize) →
+`compute_prs_by_trait` → `percentile` → `absolute_risk` → optional
+`plot_trait_panel`.
 
 ## Tools
 
@@ -220,15 +305,16 @@ Under the hood, the agent calls `download_sample_genome` → `normalize_vcf` →
 | `search_traits` | REST trait search with synonym retry |
 | `trait_info` | Trait by EFO / MONDO ID + associated PGS IDs |
 | `list_genomes` | Inventory of downloaded and normalized genomes in the cache |
-| `download_sample_genome` | Fetch a public sample WGS VCF from Zenodo (background task) |
+| `download_sample_genome` | Fetch a public sample WGS VCF from Zenodo (background task; auto-normalizes by default) |
 | `normalize_vcf` | VCF → genotype Parquet (background task) |
 | `compute_prs` | Score one VCF against one PGS model |
 | `compute_prs_batch` | Score one VCF against many PGS models (background task) |
-| `compute_prs_by_trait` | Score all PGS models for a trait, auto-save result to disk (background task) |
+| `compute_prs_by_trait` | Score models for a trait; auto-save result (background task) |
 | `percentile` | Population percentile (reference panel / theoretical / AUROC fallback) |
-| `absolute_risk` | Absolute disease risk from a PRS z-score + population prevalence |
+| `absolute_risk` | Absolute disease risk from a PRS z-score + prevalence |
 | `assess_quality` | Quality label + interpretation (pure logic, no I/O) |
-| `compare_genomes` | Cross-genome comparison from saved `compute_prs_by_trait` results |
+| `compare_genomes` | Cross-genome comparison from saved by-trait results |
+| `plot_trait_panel` | Plotly figure (JSON / optional HTML) from a saved trait report |
 
 ### Extended (opt-in via `--mode extended`)
 
@@ -246,50 +332,42 @@ Under the hood, the agent calls `download_sample_genome` → `normalize_vcf` →
 | `reference_score` / `reference_score_batch` | Score against a reference panel (needs `pgenlib`) |
 | `pgen_read_pvar` / `pgen_read_psam` / `pgen_score` | PLINK2 binary ops (needs `pgenlib`) |
 
-> **File paths:** computation tools take local paths (VCF / normalized Parquet /
-> `.pgen` dir) on the **server's** filesystem. Over stdio that's your machine.
-> **Reference / pgen tools** need the optional native `pgenlib` (Linux/WSL —
-> `uv sync --extra reference`); without it they return a clear install hint.
+> **File paths:** computation tools take local paths on the **server**
+> filesystem. Over stdio that is your machine. Reference / pgen tools need
+> `uv sync --extra reference` (Linux/WSL).
 
-## Prompts and Resources
-
-MCP prompts are reusable prompt templates that agents can invoke to structure
-their interpretation of results:
+## Prompts and resources
 
 | Prompt | Description |
 |--------|-------------|
-| `compute_prs_for_trait` | Step-by-step workflow: search → normalize → score → interpret |
-| `interpret_prs_result` | Interpret a single PRS result (verdict, key numbers, context, actions) |
-| `interpret_trait_results` | Interpret combined results across multiple models for one trait |
+| `compute_prs_for_trait` | Step-by-step: search → normalize → score → interpret |
+| `interpret_prs_for_trait` | End-to-end trait read with quality shortlist and consensus |
+| `interpret_prs_result` | Interpret a single PRS result |
+| `interpret_trait_results` | Interpret combined results across models for one trait |
 
-Resource: `resource://prs/panels` — lists available reference panels, supported
-genome builds, and the active cache directory.
+Resource: `resource://prs/panels` — reference panels, genome builds, and active
+cache directory.
 
-## Typical Agent Workflow
-
-A full PRS analysis through the MCP server follows this chain:
-
-```
-1. search_traits("venous thromboembolism")     → find trait ID (EFO_0001645)
-2. download_sample_genome(sample="anton")       → download VCF
-3. normalize_vcf(vcf_path)                      → VCF → Parquet
-4. compute_prs_by_trait(trait_id, vcf_path)      → score all PGS models, auto-save JSON
-5. percentile(prs_score, pgs_id)                → population percentile + z-score
-6. absolute_risk(pgs_id, z_score)               → lifetime probability + risk ratio
-7. assess_quality(match_rate, auroc, percentile) → quality label
-```
-
-For **cross-genome comparison**, repeat steps 2–6 for each genome, then:
+## Typical MCP workflow
 
 ```
-8. compare_genomes(result_paths=[...])          → ranked comparison across genomes
+1. search_traits("venous thromboembolism")     → trait ID (e.g. EFO_0001645)
+2. download_sample_genome(sample="anton")       → VCF (+ normalized Parquet)
+3. compute_prs_by_trait(trait_id, genotypes_path) → score models, auto-save JSON
+4. percentile(prs_score, pgs_id)                → percentile + z-score
+5. absolute_risk(pgs_id, z_score)               → lifetime probability + risk ratio
+6. assess_quality(...)                          → quality label
+7. plot_trait_panel(result_path)                → optional chart for the client
 ```
 
-`compute_prs_by_trait` auto-saves each result as JSON in the cache directory and
-returns the file path in `result_path`. Pass those paths to `compare_genomes` to
-get per-trait rankings sorted by percentile (high → low, no directionality
-judgment — the agent interprets whether high is good or bad for each trait),
-percentile spread, model consistency, and the most divergent traits highlighted.
+For cross-genome comparison, repeat scoring per genome, then:
+
+```
+8. compare_genomes(result_paths=[...])          → ranked comparison
+```
+
+`compute_prs_by_trait` returns `result_path`; pass those paths to
+`compare_genomes` or `plot_trait_panel`.
 
 ## Modes
 
@@ -297,23 +375,22 @@ percentile spread, model consistency, and the most divergent traits highlighted.
 
 | Mode | What's registered |
 |------|-------------------|
-| `essentials` | Catalog lookup + core compute/analyze workflow + genome comparison. Small default tool list = less context pollution for the agent. |
-| `extended` | Everything: batch downloads, HuggingFace upload, prevalence priors, multi-method absolute risk, reference-panel / pgen scoring. |
+| `essentials` | Catalog + core compute/analyze + comparison. Smaller tool list for clients. |
+| `extended` | Batch downloads, HF upload, prevalence, multi-method risk, reference/pgen. |
 
 ## Configuration
 
-All settings are optional — the server boots with sensible defaults.
-See [`.env.example`](./.env.example) and
-[`settings.py`](src/just_prs_mcp/settings.py) for the full list.
+All settings are optional. See [`.env.example`](./.env.example) and
+[`settings.py`](src/just_prs_mcp/settings.py).
 
 | Variable | Description |
 |----------|-------------|
 | `PRS_MCP_MODE` | `essentials` (default) or `extended` |
-| `PRS_MCP_CACHE_DIR` | Root for cached catalog data, scoring files, reference panels, and saved results. Defaults to just-prs's own (`PRS_CACHE_DIR` / platformdirs). |
+| `PRS_MCP_CACHE_DIR` | Cache for catalog data, scoring files, panels, results |
 | `PRS_MCP_DEFAULT_GENOME_BUILD` | Default genome build (`GRCh38`) |
 | `PRS_MCP_DEFAULT_PANEL` | Default reference panel (`1000g`) |
-| `PRS_MCP_DUCKDB_MEMORY_LIMIT` | DuckDB memory limit for batch scoring (e.g. `8GB`) |
-| `PRS_MCP_HF_TOKEN` | HuggingFace token for `push_catalog_to_hf` (also honors `HF_TOKEN`) |
+| `PRS_MCP_DUCKDB_MEMORY_LIMIT` | DuckDB memory for batch scoring (e.g. `8GB`) |
+| `PRS_MCP_HF_TOKEN` | HuggingFace token for `push_catalog_to_hf` (also `HF_TOKEN`) |
 | `PRS_MCP_TRANSPORT` | `stdio` / `http` / `sse` |
 | `PRS_MCP_HOST` / `PRS_MCP_PORT` | Bind address for HTTP/SSE (default `0.0.0.0:3011`) |
 | `PRS_MCP_LOG_LEVEL` | Logging level (`info` by default) |
@@ -322,78 +399,80 @@ See [`.env.example`](./.env.example) and
 
 ### Percentile estimation
 
-Percentiles are computed by scoring the **1000 Genomes Project phase 3**
-reference panel (2,504 individuals, 5 superpopulations: AFR, AMR, EAS, EUR, SAS)
-on GRCh38 harmonized scoring files from the PGS Catalog. Each individual's PRS
-is computed as `Σ(effect_weight × dosage)` for matched variants, then percentiles
-are derived per superpopulation. The user's VCF is scored with the same engine
-and placed on this distribution.
+Percentiles use the **1000 Genomes Project phase 3** panel (2,504 individuals;
+AFR, AMR, EAS, EUR, SAS) on GRCh38 harmonized scoring files. PRS is
+`Σ(effect_weight × dosage)` for matched variants; the user sample is placed on
+the same distribution.
 
 ### Quality scoring
 
-Each PGS model gets a synthetic quality score (0–100) based on four tiers:
-- **T1a**: AUROC / C-index reported (strongest evidence)
-- **T1b**: Beta only (0.95× penalty)
-- **T2**: OR / HR only (0.90× penalty; converted via probit transform)
+Synthetic quality score (0–100) from four tiers:
+- **T1a**: AUROC / C-index (strongest)
+- **T1b**: Beta only (0.95×)
+- **T2**: OR / HR only (0.90×; probit transform)
 - **T3**: No performance metric (0.6× floor)
 
-The score also factors cohort size (log-scaled), model coverage, and a
-harmonized-score penalty if coordinates were lifted over. Quality labels:
-High (≥70), Normal (≥50), Moderate (≥30), Low (<30).
+Also factors cohort size, coverage, and harmonized-score penalty. Labels: High
+(≥70), Normal (≥50), Moderate (≥30), Low (<30).
 
 ### Absolute risk
 
-For disease traits, `absolute_risk` converts a PRS z-score into a concrete
-lifetime probability and risk ratio vs the population average, using trait
-prevalence and published effect-size data. A `risk_ratio` of 1.0 means
-population-average risk; >1 means elevated; <1 means reduced. When prevalence
-data is unavailable, the tool raises an error — the agent should disclose this
-explicitly.
+For disease traits, `absolute_risk` converts a z-score into lifetime probability
+and risk ratio vs population average. `risk_ratio` 1.0 = average; >1 elevated;
+<1 reduced. If prevalence data is unavailable, the tool reports that explicitly.
 
 ### Interpreting results
 
-The server's built-in instructions guide connected agents to:
-- Present PRS as genetic predisposition, not a measurement of the trait itself.
-- Always call `absolute_risk` after `percentile` for disease traits.
-- Respect trait directionality: higher percentile = more risk for disease traits
-  (bad), more of the trait for positive traits (good), meaningless for neutral traits.
-- Flag ancestry mismatches, low coverage, and model disagreement.
-- Cite PGS IDs with links to the [PGS Catalog](https://www.pgscatalog.org/).
+Built-in instructions guide agents to:
+- Present PRS as predisposition, not a trait measurement
+- Call `absolute_risk` after `percentile` for disease traits
+- Respect trait directionality
+- Flag ancestry mismatches, low coverage, and model disagreement
+- Cite PGS IDs with links to the [PGS Catalog](https://www.pgscatalog.org/)
 
-For a thorough discussion of PRS interpretation, quality methodology, ancestry
-considerations, and common questions, see the
-[just-prs documentation](https://github.com/antonkulaga/just-prs#research-use-only-interpreting-prs-results).
+See the
+[just-prs interpretation guide](https://github.com/dna-seq/just-prs#research-use-only-interpreting-prs-results).
 
-## Research Use Only
+## Research use only
 
-PRS results from this server are for **research and educational purposes only**
-and do not constitute medical advice. Key caveats:
+PRS results are for **research and educational purposes only** and do not
+constitute medical advice.
 
-- PRS models are statistical proxies, not causal readouts. Most GWAS variants are
-  tag SNPs in linkage disequilibrium with causal loci, not the causal variants
-  themselves.
-- Many published scores have limited validation, narrow ancestry representation,
-  or modest predictive power. Being listed in the PGS Catalog does not mean a
-  score is clinically ready.
-- A high PRS shifts estimated risk relative to a reference population, but
-  environment, lifestyle, age, sex, and clinical biomarkers often matter as much
-  as or more than the common-variant signal.
-- Low match rates (common with microarray-based consumer tests) mean the score
-  used only a fragment of the model — noisier and less informative.
-- Ancestry matters: scores trained in one population often lose accuracy in
-  another due to differing LD patterns and allele frequencies.
+- PRS models are statistical proxies, not causal readouts.
+- Catalog listing does not mean clinical readiness.
+- Environment, lifestyle, age, sex, and biomarkers often matter as much as or
+  more than common-variant signal.
+- Low match rates (common with consumer arrays) mean a noisier, less informative
+  score.
+- Ancestry matters: accuracy often drops outside the training population.
 
 A high PRS is not a diagnosis; a low PRS is not a guarantee.
+
+## Privacy
+
+Genomic computation is designed to stay local:
+
+- Over **stdio** / Claude Desktop / the Claude plugin, tools read paths on **your**
+  machine. VCFs are not uploaded to a third-party API by this server.
+- There is deliberately no client-to-server VCF upload or remote-fetch tool.
+- Optional HuggingFace upload (`push_catalog_to_hf`, extended mode) sends
+  **catalog metadata**, not personal genotype files, and only when you invoke it
+  with a token.
 
 ## Deployment
 
 - **Docker**: `docker build -t just-prs-mcp . && docker run -p 3011:3011 just-prs-mcp`
-  (defaults to HTTP).
-- **Smithery**: `uv sync --extra smithery`; entrypoint in `pyproject.toml`
-  `[tool.smithery]` + `smithery.yaml`.
-- **Declarative**: `fastmcp.json` drives `fastmcp run` / `fastmcp dev`.
+- **Smithery** (GitHub connect): repo is ready — `smithery.yaml` (`runtime: python`)
+  + `[tool.smithery]` pointing at `just_prs_mcp.server:start_mcp_smithery`.
+  1. Push this repo to GitHub.
+  2. Follow the current [Smithery publishing guide](https://smithery.ai/docs/build/publish).
+  3. Optional: set `PRS_MCP_MODE=extended` (or other `PRS_MCP_*`) in the Smithery
+     project env if you want the full tool surface on the hosted instance.
+  Local smoke-test of the same entrypoint:
+  `uv run smithery dev` / `uv run playground` / `uv run start`.
+- **Declarative**: `fastmcp.json` for `fastmcp run` / `fastmcp dev`
 
-## Project Layout
+## Project layout
 
 ```
 src/just_prs_mcp/
@@ -401,6 +480,7 @@ src/just_prs_mcp/
   settings.py        pydantic-settings (PRS_MCP_*), safe defaults
   client.py          shared PRSCatalog / REST-client construction + adapters
   models.py          Pydantic tool I/O models (+ reused just-prs models)
+  plugin_package.py  minimal Claude plugin ZIP builder
   logging_setup.py   stdlib logging → stderr
   tools/
     catalog.py         essentials — PGS Catalog search and lookup

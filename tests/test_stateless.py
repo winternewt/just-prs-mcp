@@ -39,6 +39,7 @@ async def test_genomes_resource_mirrors_list_genomes(tmp_path):
     import json
 
     from fastmcp.client import Client
+    from mcp.types import TextResourceContents
 
     from just_prs_mcp.server import build_server
     from just_prs_mcp.settings import Settings
@@ -52,9 +53,23 @@ async def test_genomes_resource_mirrors_list_genomes(tmp_path):
     async with Client(transport=server) as client:
         tool_cat = (await client.call_tool("list_genomes", {})).data
         res = await client.read_resource("resource://prs/genomes")
+        assert isinstance(res[0], TextResourceContents)
         payload = json.loads(res[0].text)
 
     assert payload["cache_dir"] == str(tmp_path)
     assert [e["path"] for e in payload["downloaded"]] == [e.path for e in tool_cat.downloaded]
     assert payload["downloaded"][0]["filename"] == "antonkulaga.vcf"
     assert payload["downloaded"][0]["sample_alias"] == "anton"
+
+
+async def test_agno_mcp_tools_connect_to_in_memory_server():
+    """Agno discovers the actual FastMCP tool surface without starting a subprocess."""
+    from agno.tools.mcp import MCPTools
+    from fastmcp.client.transports import FastMCPTransport
+
+    from just_prs_mcp.server import build_server
+    from just_prs_mcp.settings import Settings
+
+    transport = FastMCPTransport(build_server(mode="essentials", settings=Settings()))
+    async with transport.connect_session() as session, MCPTools(session=session) as mcp_tools:
+        assert {"search_scores", "compute_prs", "plot_trait_panel"} <= set(mcp_tools.functions)

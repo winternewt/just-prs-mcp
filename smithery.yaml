@@ -1,4 +1,5 @@
-# Optional: Smithery cloud deployment (https://smithery.ai).
-# The server entrypoint is set in pyproject.toml under [tool.smithery].
-# No API key is required at boot — keys are injected per request.
+# Smithery publishing guide: https://smithery.ai/docs/build/publish
+# Smithery installs this uv project and runs the factory in [tool.smithery].server
+# (just_prs_mcp.server:start_mcp_smithery) over streamable HTTP.
+# No API key is required at boot — optional knobs are PRS_MCP_* / session config.
 runtime: "python"

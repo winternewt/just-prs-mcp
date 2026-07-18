@@ -1,0 +1,80 @@
+{
+  "manifest_version": "0.3",
+  "name": "just-prs",
+  "version": "0.2.0",
+  "description": "Search 5,000+ polygenic scoring models from the PGS Catalog, normalize VCFs, compute polygenic risk scores, and interpret percentiles and absolute risk — all locally, keeping genomic data on your machine.",
+  "long_description": "An MCP server wrapping the just-prs library. Gives Claude Desktop access to the PGS Catalog for trait/score search, VCF normalization via Polars, single and batch PRS computation, population percentiles, absolute-risk estimation, cross-genome comparison, and quality assessment. Two public sample genomes are included for quick demos. Extended mode adds bulk downloads, reference-panel scoring, and HuggingFace upload.",
+  "author": {
+    "name": "Anton Kulaga",
+    "email": "anton.kulaga@uni-rostock.de"
+  },
+  "homepage": "https://github.com/dna-seq/just-prs-mcp",
+  "repository": "https://github.com/dna-seq/just-prs-mcp",
+  "license": "MIT",
+  "icons": [
+    {
+      "src": "images/icon.png",
+      "size": 512,
+      "theme": "light"
+    }
+  ],
+  "server": {
+    "type": "uv",
+    "entry_point": "just-prs-mcp",
+    "args": ["stdio"],
+    "mcp_config": {
+      "env": {
+        "PRS_MCP_MODE": "essentials"
+      }
+    }
+  },
+  "tools": [
+    { "name": "search_scores",        "title": "Search PGS scores",      "readOnlyHint": true  },
+    { "name": "score_info",           "title": "Score metadata",          "readOnlyHint": true  },
+    { "name": "best_performance",     "title": "Best performance",        "readOnlyHint": true  },
+    { "name": "search_traits",        "title": "Search traits",           "readOnlyHint": true  },
+    { "name": "trait_info",           "title": "Trait info",              "readOnlyHint": true  },
+    { "name": "normalize_vcf",        "title": "Normalize VCF",          "readOnlyHint": false },
+    { "name": "download_sample_genome","title": "Download sample genome", "readOnlyHint": false },
+    { "name": "list_genomes",         "title": "List genomes",            "readOnlyHint": true  },
+    { "name": "compute_prs",          "title": "Compute PRS",             "readOnlyHint": true  },
+    { "name": "compute_prs_batch",    "title": "Compute PRS (batch)",     "readOnlyHint": true  },
+    { "name": "compute_prs_by_trait", "title": "Compute PRS by trait",    "readOnlyHint": false },
+    { "name": "percentile",           "title": "PRS percentile",          "readOnlyHint": true  },
+    { "name": "absolute_risk",        "title": "Absolute risk",           "readOnlyHint": true  },
+    { "name": "assess_quality",       "title": "Assess quality",          "readOnlyHint": true  },
+    { "name": "compare_genomes",      "title": "Compare genomes",         "readOnlyHint": true  },
+    { "name": "plot_trait_panel",     "title": "Plot trait panel",         "readOnlyHint": true  }
+  ],
+  "tools_generated": false,
+  "user_config": {
+    "mode": {
+      "type": "string",
+      "description": "Tool surface: 'essentials' (default) or 'extended' for bulk/reference tools",
+      "default": "essentials"
+    },
+    "cache_dir": {
+      "type": "string",
+      "description": "Cache directory for PGS Catalog data and scoring files (optional)"
+    }
+  },
+  "privacy_policies": [
+    {
+      "url": "https://github.com/dna-seq/just-prs-mcp#privacy",
+      "caption": "Privacy Policy"
+    }
+  ],
+  "compatibility": {
+    "platforms": ["darwin", "linux", "win32"],
+    "runtimes": {
+      "python": ">=3.13"
+    }
+  },
+  "keywords": [
+    "genomics",
+    "polygenic-risk-score",
+    "PGS Catalog",
+    "bioinformatics",
+    "genetics"
+  ]
+}

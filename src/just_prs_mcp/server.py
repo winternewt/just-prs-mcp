@@ -273,11 +273,15 @@ def cli_app() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Optional Smithery cloud deployment (guarded; needs the `smithery` extra).
-# No boot-time configuration is required; cache dir / mode are optional.
+# Smithery cloud deployment (GitHub connect). Factory must be zero-arg —
+# `smithery start` / the hosted runtime call ``start_mcp_smithery()`` with no
+# arguments. Session config is available inside tools via ``ctx.session_config``;
+# tool registration (mode) is decided here from ``Settings`` / ``PRS_MCP_*``.
 # --------------------------------------------------------------------------- #
-def _smithery_unavailable(ctx):  # pragma: no cover - only when extra missing
-    raise RuntimeError("Smithery support requires the 'smithery' extra: uv sync --extra smithery")
+def _smithery_unavailable():  # pragma: no cover - only when smithery missing
+    raise RuntimeError(
+        "Smithery support requires the 'smithery' package. Install project deps with: uv sync"
+    )
 
 
 try:
@@ -285,17 +289,24 @@ try:
     from smithery.decorators import smithery  # type: ignore[import-not-found]
 
     class SmitheryConfigSchema(BaseModel):
-        mode: str | None = Field(default=None, description="essentials | extended")
+        """Shown in the Smithery install UI; process-level defaults still come from Settings."""
+
+        mode: Mode = Field(
+            default="essentials",
+            description="Tool surface (essentials = default; extended = full).",
+        )
         cache_dir: str | None = Field(
-            default=None, description="Optional cache directory for catalog/scoring data."
+            default=None,
+            description="Optional cache directory for catalog/scoring data.",
         )
 
     @smithery.server(config_schema=SmitheryConfigSchema)
-    def start_mcp_smithery(ctx):  # pragma: no cover - run by Smithery runtime
-        """Smithery entrypoint: return a fresh server."""
-        return build_server()
+    def start_mcp_smithery():
+        """Smithery entrypoint: return a fresh FastMCP server."""
+        settings = Settings()
+        return build_server(settings=settings)
 
-except ImportError:  # pragma: no cover - smithery extra not installed
+except ImportError:  # pragma: no cover - smithery not installed
     start_mcp_smithery = _smithery_unavailable
 
 

@@ -1,12 +1,12 @@
-"""Agentic integration tests — an LLM agent drives the PRS tools end-to-end.
+"""Agentic integration tests — an LLM agent drives MCP tools end-to-end.
 
-Modelled on the ensembl-mcp agent tests: each test fires a natural-language
-query through the Agno agent and asserts expected keywords in the response.
+Each test fires a natural-language query through Agno's MCP client, connected
+to an in-memory just-prs MCP server. This covers registered schemas, tool
+annotations, and handlers rather than direct Python wrappers around just-prs.
 
 Requirements:
 - ``uv sync --dev`` (installs agno + model backend).
-- An API key in the environment (``PRS_MCP_AGENT_API_KEY``, ``GEMINI_API_KEY``,
-  or ``GOOGLE_API_KEY``). Tests skip when no key is found.
+- An OpenRouter API key in ``PRS_MCP_AGENT_API_KEY``. Tests skip when no key is found.
 - Network access to the PGS Catalog REST API and (for the heavy tests) Zenodo.
 
 Run:
@@ -31,10 +31,7 @@ def agent_settings() -> Settings:
 
 def _require_agent_key(settings: Settings) -> None:
     if get_agent_api_key(settings) is None:
-        pytest.skip(
-            "Set PRS_MCP_AGENT_API_KEY, GEMINI_API_KEY, or GOOGLE_API_KEY "
-            "to run agent integration tests."
-        )
+        pytest.skip("Set PRS_MCP_AGENT_API_KEY to run agent integration tests.")
 
 
 # ------------------------------------------------------------------
@@ -60,8 +57,7 @@ def test_agent_looks_up_score(agent_settings: Settings) -> None:
     _require_agent_key(agent_settings)
 
     response = run_agent_query(
-        "What trait does PGS000001 measure? Give me its name and how many "
-        "variants it has.",
+        "What trait does PGS000001 measure? Give me its name and how many variants it has.",
         agent_settings,
     )
 
@@ -113,9 +109,25 @@ def test_agent_compares_intelligence_and_thrombosis(agent_settings: Settings) ->
     lower = response.lower()
     assert "anton" in lower, "Response should mention Anton"
     assert "livia" in lower, "Response should mention Livia"
-    assert (
-        "intelligence" in lower or "cognitive" in lower
-    ), "Response should discuss intelligence"
-    assert (
-        "thrombosis" in lower or "dvt" in lower or "venous" in lower
-    ), "Response should discuss thrombosis/DVT"
+    assert "intelligence" in lower or "cognitive" in lower, "Response should discuss intelligence"
+    assert "thrombosis" in lower or "dvt" in lower or "venous" in lower, (
+        "Response should discuss thrombosis/DVT"
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.network
+def test_agent_creates_trait_panel(agent_settings: Settings) -> None:
+    """Agent obtains a real report path, then builds its Plotly trait panel through MCP."""
+    _require_agent_key(agent_settings)
+
+    response = run_agent_query(
+        "For Anton, compute a curated PRS report for intelligence. Download and normalize the "
+        "genome if required. Then use the report's result_path to create a Plotly trait panel. "
+        "Briefly describe the chart and confirm that the Plotly figure specification was created.",
+        agent_settings,
+    )
+
+    lower = response.lower()
+    assert "intelligence" in lower or "cognitive" in lower
+    assert "plotly" in lower

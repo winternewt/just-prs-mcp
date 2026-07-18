@@ -56,8 +56,8 @@ class Settings(BaseSettings):
 
     # Agno agent (dev-only; the MCP server itself needs none of these).
     agent_api_key: str | None = None
-    agent_model_id: str = "gemini-flash-latest"
-    agent_base_url: str | None = None
+    agent_model_id: str = "z-ai/glm-5.2"
+    agent_base_url: str | None = "https://openrouter.ai/api/v1"
     agent_timeout: float = 120.0
 
     # Logging (stdlib logging -> stderr; stdout stays a clean JSON-RPC channel).

@@ -29,7 +29,12 @@ from just_prs_mcp.settings import Settings
 
 log = get_logger()
 
-_READ_ONLY = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True}
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
 
 
 def _score_summary(row: dict) -> ScoreSummary:

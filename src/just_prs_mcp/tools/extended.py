@@ -32,6 +32,17 @@ from just_prs_mcp.settings import Settings
 
 log = get_logger()
 
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+}
+_LOCAL_WRITE = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+}
+
 _PREVALENCE_FIELDS = (
     "efo_id",
     "trait_label",
@@ -66,9 +77,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
     @mcp.tool(
         task=True,
         tags={"extended"},
-        annotations=ToolAnnotations(
-            title="Normalize array", readOnlyHint=False, idempotentHint=True
-        ),
+        annotations=ToolAnnotations(title="Normalize array", **_LOCAL_WRITE),
     )
     async def normalize_array(
         array_path: str,
@@ -110,7 +119,9 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
     @mcp.tool(
         tags={"extended"},
         annotations=ToolAnnotations(
-            title="Download scoring file", readOnlyHint=False, openWorldHint=True
+            title="Download scoring file",
+            openWorldHint=True,
+            **_LOCAL_WRITE,
         ),
     )
     def download_scoring_file(
@@ -139,7 +150,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         tags={"extended"},
-        annotations=ToolAnnotations(title="List PGS IDs", readOnlyHint=True, openWorldHint=True),
+        annotations=ToolAnnotations(title="List PGS IDs", openWorldHint=True, **_READ_ONLY),
     )
     def list_pgs_ids() -> list[str]:
         """List every PGS Catalog score ID available on the EBI FTP server."""
@@ -154,7 +165,9 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         task=True,
         tags={"extended"},
         annotations=ToolAnnotations(
-            title="Download all metadata", readOnlyHint=False, openWorldHint=True
+            title="Download all metadata",
+            openWorldHint=True,
+            **_LOCAL_WRITE,
         ),
     )
     async def download_all_metadata(
@@ -186,7 +199,9 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         task=True,
         tags={"extended"},
         annotations=ToolAnnotations(
-            title="Bulk download scores", readOnlyHint=False, openWorldHint=True
+            title="Bulk download scores",
+            openWorldHint=True,
+            **_LOCAL_WRITE,
         ),
     )
     async def bulk_download_scores(
@@ -229,9 +244,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         tags={"extended"},
-        annotations=ToolAnnotations(
-            title="Prevalence prior", readOnlyHint=True, openWorldHint=True
-        ),
+        annotations=ToolAnnotations(title="Prevalence prior", openWorldHint=True, **_READ_ONLY),
     )
     def prevalence_info(
         pgs_id: str | None = None,
@@ -300,7 +313,9 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
     @mcp.tool(
         tags={"extended"},
         annotations=ToolAnnotations(
-            title="Absolute risk (all methods)", readOnlyHint=True, openWorldHint=True
+            title="Absolute risk (all methods)",
+            openWorldHint=True,
+            **_READ_ONLY,
         ),
     )
     def absolute_risk_bundle(
@@ -347,7 +362,11 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         task=True,
         tags={"extended"},
         annotations=ToolAnnotations(
-            title="Push catalog to HuggingFace", readOnlyHint=False, openWorldHint=True
+            title="Push catalog to HuggingFace",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=True,
         ),
     )
     async def push_catalog_to_hf(ctx: Context, repo_id: str | None = None) -> OpResult:

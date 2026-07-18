@@ -39,3 +39,11 @@ dev:
 
 # Everything CI would run.
 ci: lint types test
+
+# Build the Claude Code plugin ZIP.
+plugin:
+    uv run pack plugin
+
+# Build the MCPB desktop extension bundle.
+mcpb:
+    uv run pack mcpb

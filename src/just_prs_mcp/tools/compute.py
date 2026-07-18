@@ -41,6 +41,17 @@ from just_prs_mcp.settings import Settings
 
 log = get_logger()
 
+_CACHE_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+}
+_LOCAL_WRITE = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+}
+
 # Public sample genomes open-sourced by the just-dna-lite authors (see that
 # project's README). For users who want to try PRS but have no VCF of their own.
 _SAMPLE_GENOMES: dict[str, dict[str, str]] = {
@@ -654,7 +665,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         task=True,
-        annotations=ToolAnnotations(title="Normalize VCF", readOnlyHint=False, idempotentHint=True),
+        annotations=ToolAnnotations(title="Normalize VCF", **_LOCAL_WRITE),
     )
     async def normalize_vcf(
         vcf_path: str,
@@ -736,7 +747,9 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
     @mcp.tool(
         task=True,
         annotations=ToolAnnotations(
-            title="Download sample genome", readOnlyHint=False, openWorldHint=True
+            title="Download sample genome",
+            openWorldHint=True,
+            **_LOCAL_WRITE,
         ),
     )
     async def download_sample_genome(
@@ -907,7 +920,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         return OpResult(success=True, message=msg, data=data)
 
     @mcp.tool(
-        annotations=ToolAnnotations(title="List genomes", readOnlyHint=True),
+        annotations=ToolAnnotations(title="List genomes", **_CACHE_ONLY),
     )
     def list_genomes() -> GenomeCatalog:
         """List genomes available in the server's cache directory.
@@ -927,9 +940,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         """
         return _scan_genome_catalog(settings)
 
-    @mcp.tool(
-        annotations=ToolAnnotations(title="Compute PRS", readOnlyHint=True, openWorldHint=True)
-    )
+    @mcp.tool(annotations=ToolAnnotations(title="Compute PRS", openWorldHint=True, **_CACHE_ONLY))
     def compute_prs(
         vcf_path: str,
         pgs_id: str,
@@ -981,7 +992,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         task=True,
-        annotations=ToolAnnotations(title="Compute PRS (batch)", readOnlyHint=True),
+        annotations=ToolAnnotations(title="Compute PRS (batch)", **_CACHE_ONLY),
     )
     async def compute_prs_batch(
         vcf_path: str,
@@ -1017,7 +1028,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         task=True,
-        annotations=ToolAnnotations(title="Compute PRS by trait", readOnlyHint=True),
+        annotations=ToolAnnotations(title="Compute PRS by trait", **_LOCAL_WRITE),
     )
     async def compute_prs_by_trait(
         trait_id: str,
@@ -1224,7 +1235,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         return report
 
     @mcp.tool(
-        annotations=ToolAnnotations(title="PRS percentile", readOnlyHint=True, openWorldHint=True)
+        annotations=ToolAnnotations(title="PRS percentile", openWorldHint=True, **_CACHE_ONLY)
     )
     def percentile(
         prs_score: float,
@@ -1261,9 +1272,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         except Exception as exc:  # noqa: BLE001
             raise ToolError(f"Percentile estimation failed for {pgs_id}: {exc}") from exc
 
-    @mcp.tool(
-        annotations=ToolAnnotations(title="Absolute risk", readOnlyHint=True, openWorldHint=True)
-    )
+    @mcp.tool(annotations=ToolAnnotations(title="Absolute risk", openWorldHint=True, **_CACHE_ONLY))
     def absolute_risk(pgs_id: str, z_score: float, sex: str | None = None) -> AbsoluteRisk:
         """Estimate absolute disease risk from a PRS z-score and population prevalence.
 
@@ -1282,7 +1291,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             )
         return risk
 
-    @mcp.tool(annotations=ToolAnnotations(title="Assess quality", readOnlyHint=True))
+    @mcp.tool(annotations=ToolAnnotations(title="Assess quality", **_CACHE_ONLY))
     def assess_quality(
         match_rate: float,
         auroc: float | None = None,
@@ -1310,7 +1319,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         )
 
     @mcp.tool(
-        annotations=ToolAnnotations(title="Compare genomes", readOnlyHint=True),
+        annotations=ToolAnnotations(title="Compare genomes", **_CACHE_ONLY),
     )
     def compare_genomes(
         result_paths: list[str],
@@ -1471,7 +1480,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         )
 
     @mcp.tool(
-        annotations=ToolAnnotations(title="Plot trait panel", readOnlyHint=True),
+        annotations=ToolAnnotations(title="Plot trait panel", **_CACHE_ONLY),
     )
     def plot_trait_panel(result_path: str, include_html: bool = False) -> TraitPanelPlot:
         """Build a Plotly figure spec for a saved by-trait PRS report.

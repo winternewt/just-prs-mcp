@@ -40,6 +40,17 @@ _PGENLIB_HINT = (
     "(Linux/WSL only): uv sync --extra reference."
 )
 
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+}
+_LOCAL_WRITE = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+}
+
 
 def _dist_rows(df: pl.DataFrame) -> list[DistributionRow]:
     rows: list[DistributionRow] = []
@@ -87,7 +98,9 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(
-            title="Download reference panel", readOnlyHint=False, openWorldHint=True
+            title="Download reference panel",
+            openWorldHint=True,
+            **_LOCAL_WRITE,
         ),
     )
     async def download_reference_panel(
@@ -119,7 +132,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
     @mcp.tool(
         task=True,
         tags={"extended", "reference"},
-        annotations=ToolAnnotations(title="Reference score", readOnlyHint=True, openWorldHint=True),
+        annotations=ToolAnnotations(title="Reference score", openWorldHint=True, **_READ_ONLY),
     )
     async def reference_score(
         pgs_id: str,
@@ -158,7 +171,9 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(
-            title="Reference score (batch)", readOnlyHint=True, openWorldHint=True
+            title="Reference score (batch)",
+            openWorldHint=True,
+            **_READ_ONLY,
         ),
     )
     async def reference_score_batch(
@@ -215,7 +230,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         tags={"extended", "reference"},
-        annotations=ToolAnnotations(title="Read .pvar", readOnlyHint=True),
+        annotations=ToolAnnotations(title="Read .pvar", **_READ_ONLY),
     )
     def pgen_read_pvar(pvar_path: str, limit: int = 20) -> list[dict]:
         """Read a PLINK2 ``.pvar`` / ``.pvar.zst`` variant table (first ``limit`` rows)."""
@@ -232,7 +247,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         tags={"extended", "reference"},
-        annotations=ToolAnnotations(title="Read .psam", readOnlyHint=True),
+        annotations=ToolAnnotations(title="Read .psam", **_READ_ONLY),
     )
     def pgen_read_psam(psam_path: str, limit: int = 20) -> list[dict]:
         """Read a PLINK2 ``.psam`` sample table (iid/superpop/population; first ``limit`` rows)."""
@@ -251,7 +266,9 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(
-            title="Score against .pgen dir", readOnlyHint=True, openWorldHint=True
+            title="Score against .pgen dir",
+            openWorldHint=True,
+            **_READ_ONLY,
         ),
     )
     async def pgen_score(

@@ -61,3 +61,28 @@ async def test_no_auth_tool(essentials_client, extended_client):
         names = await _tool_names(client)
         assert "authenticate" not in names
         assert "order_custom_cake" not in names
+
+
+async def test_tool_annotations_distinguish_analysis_from_writes(
+    essentials_client, extended_client
+):
+    """Cache-only analyses are permissionless; user-visible writes are not."""
+    essentials = {tool.name: tool for tool in await essentials_client.list_tools()}
+    extended = {tool.name: tool for tool in await extended_client.list_tools()}
+
+    for name in ("search_scores", "compute_prs", "plot_trait_panel"):
+        annotations = essentials[name].annotations
+        assert annotations and annotations.readOnlyHint is True
+        assert annotations.destructiveHint is False
+        assert annotations.idempotentHint is True
+
+    for name in ("normalize_vcf", "download_sample_genome", "compute_prs_by_trait"):
+        annotations = essentials[name].annotations
+        assert annotations and annotations.readOnlyHint is False
+        assert annotations.destructiveHint is False
+        assert annotations.idempotentHint is True
+
+    for name in ("download_scoring_file", "push_catalog_to_hf"):
+        annotations = extended[name].annotations
+        assert annotations and annotations.readOnlyHint is False
+        assert annotations.destructiveHint is False

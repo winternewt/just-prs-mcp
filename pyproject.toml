@@ -1,11 +1,11 @@
 [project]
 name = "just-prs-mcp"
-version = "0.1.3"
+version = "0.2.0"
 description = "An MCP server wrapping just-prs — PGS Catalog search and polygenic risk score computation"
 readme = "README.md"
 requires-python = ">=3.13"
 license = { file = "LICENSE" }
-authors = [{ name = "Your Name", email = "you@example.com" }]
+authors = [{ name = "Anton Kulaga", email = "anton.kulaga@uni-rostock.de" }]
 keywords = ["mcp", "fastmcp", "prs", "pgs-catalog", "polygenic-risk-score", "genomics"]
 
 dependencies = [
@@ -17,12 +17,12 @@ dependencies = [
     "pydantic-settings>=2",
     "typer>=0.16",
     "anyio>=4",
-    "just-prs==0.4.12",
+    "just-prs==0.7.6",
+    # Required for Smithery GitHub-connect deploy (`runtime: python` + [tool.smithery]).
+    "smithery>=0.4.2",
 ]
 
 [project.optional-dependencies]
-# Optional cloud deployment glue. `uv sync --extra smithery` to enable.
-smithery = ["smithery>=0.4.2"]
 # Reference-panel / pgen scoring tools need the native pgenlib (no Windows
 # wheels — Linux/WSL only). `uv sync --extra reference` to enable those tools.
 reference = ["pgenlib; sys_platform != 'win32'"]
@@ -30,6 +30,12 @@ reference = ["pgenlib; sys_platform != 'win32'"]
 [project.scripts]
 # Primary entrypoint. Subcommands: main | stdio | http | sse  (run `just-prs-mcp --help`).
 just-prs-mcp = "just_prs_mcp.server:cli_app"
+# Packaging (subcommands: plugin, mcpb).
+pack = "just_prs_mcp.plugin_package:cli"
+# Smithery local workflow (also what the hosted runtime invokes via `start`).
+dev = "smithery.cli.dev:main"
+playground = "smithery.cli.playground:main"
+start = "smithery.cli.start:main"
 
 [build-system]
 requires = ["uv_build>=0.8.15,<0.9.0"]
