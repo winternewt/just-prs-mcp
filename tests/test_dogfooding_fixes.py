@@ -183,7 +183,14 @@ class FakeBatchCatalog:
     _RATES = {"PGS000001": 0.95, "PGS000002": 0.40, "PGS000003": 0.70}
 
     def compute_prs_batch(
-        self, vcf_path, pgs_ids, genome_build, genotypes_lf=None, attach_performance=False
+        self,
+        vcf_path,
+        pgs_ids,
+        genome_build,
+        genotype_input_mode="auto",
+        genotypes_lf=None,
+        attach_performance=False,
+        reference_restoration=False,
     ):
         from just_prs.models import PRSResult
 
@@ -231,7 +238,14 @@ class FakePerfCatalog:
     so any per-score round-trip fallback would raise (and surface as a regression)."""
 
     def compute_prs_batch(
-        self, vcf_path, pgs_ids, genome_build, genotypes_lf=None, attach_performance=False
+        self,
+        vcf_path,
+        pgs_ids,
+        genome_build,
+        genotype_input_mode="auto",
+        genotypes_lf=None,
+        attach_performance=False,
+        reference_restoration=False,
     ):
         from just_prs.models import EffectSizeInfo, PerformanceInfo, PRSResult
 
@@ -332,8 +346,11 @@ async def test_compute_prs_genotypes_path_attaches_performance(
             vcf_path,
             pgs_id,
             genome_build="GRCh38",
+            genotype_input_mode="auto",
             attach_performance=False,
             genotypes_lf=None,
+            reference_restoration=False,
+            infer_ancestry=False,
         ):
             from just_prs.models import PRSResult
 
@@ -802,7 +819,14 @@ class FakeCuratedCatalog:
         return {"pgs_id": pgs_id, **row} if row else None
 
     def compute_prs_batch(
-        self, vcf_path, pgs_ids, genome_build, genotypes_lf=None, attach_performance=False
+        self,
+        vcf_path,
+        pgs_ids,
+        genome_build,
+        genotype_input_mode="auto",
+        genotypes_lf=None,
+        attach_performance=False,
+        reference_restoration=False,
     ):
         from just_prs.models import EffectSizeInfo, PerformanceInfo, PRSResult
 
@@ -997,3 +1021,154 @@ async def test_score_info_variants_number_reads_n_variants(essentials_client, mo
 
     result = await essentials_client.call_tool("score_info", {"pgs_id": "PGS000001"})
     assert result.data.variants_number == 123456
+
+
+# ---------------------------------------------------------------------------
+# Reference restoration + WGS/ancestry detection (F15/F22/F19 wiring)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_restoration_scope_vocabulary():
+    """The MCP reference_restoration string maps to just-prs RestorationScope values."""
+    from fastmcp.exceptions import ToolError
+    from just_prs.chip_coverage import Chip
+
+    from just_prs_mcp.tools.compute import _resolve_restoration_scope, _scope_label
+
+    assert _resolve_restoration_scope("off", "wgs", None) is False
+    assert _resolve_restoration_scope("wgs", "unknown", None) is True
+    assert _resolve_restoration_scope("gsa_v3", "unknown", None) is Chip.GSA_V3
+    # auto is detection-driven.
+    assert _resolve_restoration_scope("auto", "wgs", None) is True
+    assert _resolve_restoration_scope("auto", "genotyping_array", "gsa_v3") is Chip.GSA_V3
+    assert _resolve_restoration_scope("auto", "unknown", None) is False
+    assert _resolve_restoration_scope(None, "wgs", None) is True
+    assert _scope_label(False) == "off" and _scope_label(True) == "wgs"
+    assert _scope_label(Chip.GSA_V3) == "gsa_v3"
+    with pytest.raises(ToolError):
+        _resolve_restoration_scope("not-a-chip", "unknown", None)
+
+
+def test_classify_input_type_thresholds():
+    from just_prs_mcp.tools.compute import _classify_input_type
+
+    assert _classify_input_type(6_000_000) == "wgs"
+    assert _classify_input_type(700_000) == "genotyping_array"
+    assert _classify_input_type(10_000) == "unknown"
+
+
+def test_detect_genotype_input_mode():
+    """gVCF/all-sites signals (NON_REF alt, RefCall filter) resolve to all_sites."""
+    import polars as pl
+
+    from just_prs_mcp.tools.compute import _detect_genotype_input_mode
+
+    variant_only = pl.DataFrame({"alt": ["A", "G"], "filter": ["PASS", "PASS"]}).lazy()
+    gvcf = pl.DataFrame({"alt": ["A", "<NON_REF>"], "filter": ["PASS", "PASS"]}).lazy()
+    refcall = pl.DataFrame({"alt": ["A", "G"], "filter": ["PASS", "RefCall"]}).lazy()
+
+    assert _detect_genotype_input_mode(variant_only) == "variant_only"
+    assert _detect_genotype_input_mode(gvcf) == "all_sites"
+    assert _detect_genotype_input_mode(refcall) == "all_sites"
+
+
+async def test_vcf_metainfo_pairs_input_and_ancestry(essentials_client, monkeypatch, tmp_path):
+    """F19/F15: vcf_metainfo detects input type + genotype mode and infers population."""
+    import polars as pl
+
+    from just_prs_mcp import client as mcp_client
+
+    class FakeAncestryCatalog:
+        def infer_ancestry(
+            self,
+            genotypes_path=None,
+            *,
+            genotypes_lf=None,
+            panel="1000g",
+            sample_build=None,
+            resolution="superpop",
+        ):
+            from just_prs.models import AncestryInference
+
+            return AncestryInference(
+                panel=panel,
+                genome_build=sample_build or "GRCh38",
+                superpopulation="EUR",
+                probabilities={"EUR": 0.9, "SAS": 0.1},
+                confidence=0.9,
+                coverage=0.8,
+                n_variants_used=1234,
+                n_variants_model=5000,
+            )
+
+    monkeypatch.setattr(mcp_client, "make_catalog", lambda settings: FakeAncestryCatalog())
+
+    # A small, real Parquet so genotype reading + mode detection run for real.
+    parquet = tmp_path / "geno.parquet"
+    pl.DataFrame(
+        {
+            "chrom": ["1", "1", "2"],
+            "pos": [1000, 2000, 3000],
+            "ref": ["A", "C", "G"],
+            "alt": ["G", "T", "A"],
+            "GT": ["0/1", "1/1", "0/1"],
+        }
+    ).write_parquet(parquet)
+
+    result = await essentials_client.call_tool("vcf_metainfo", {"genotypes_path": str(parquet)})
+    info = result.data
+
+    assert info.n_variants == 3
+    assert info.input_type == "unknown"  # tiny frame → not WGS/array
+    assert info.genotype_input_mode == "variant_only"
+    assert info.superpopulation == "EUR"
+    assert info.ancestry_confidence == 0.9
+    assert info.recommended_superpopulation == "EUR"
+    assert info.recommended_reference_restoration == "off"
+
+
+async def test_compute_prs_threads_reference_restoration(essentials_client, monkeypatch, tmp_path):
+    """Explicit reference_restoration is resolved and passed through to the catalog."""
+    from just_prs_mcp import client as mcp_client
+
+    captured: dict = {}
+
+    class FakeScopeCatalog:
+        def compute_prs(
+            self,
+            vcf_path,
+            pgs_id,
+            genome_build="GRCh38",
+            genotype_input_mode="auto",
+            attach_performance=False,
+            genotypes_lf=None,
+            reference_restoration=False,
+            infer_ancestry=False,
+        ):
+            from just_prs.models import PRSResult
+
+            captured["reference_restoration"] = reference_restoration
+            captured["genotype_input_mode"] = genotype_input_mode
+            return PRSResult(
+                pgs_id=pgs_id, score=1.0, variants_matched=900, variants_total=1000, match_rate=0.9
+            )
+
+    monkeypatch.setattr(mcp_client, "make_catalog", lambda settings: FakeScopeCatalog())
+
+    vcf = tmp_path / "sample.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n")
+
+    # Explicit "wgs" needs no genotype read → resolves to True regardless of the stub VCF.
+    result = await essentials_client.call_tool(
+        "compute_prs",
+        {"vcf_path": str(vcf), "pgs_id": "PGS000014", "reference_restoration": "wgs"},
+    )
+    assert result.data.pgs_id == "PGS000014"
+    assert captured["reference_restoration"] is True
+
+    # "auto" on an unreadable stub VCF is best-effort → restoration disabled (off), not a crash.
+    await essentials_client.call_tool(
+        "compute_prs",
+        {"vcf_path": str(vcf), "pgs_id": "PGS000014", "reference_restoration": "auto"},
+    )
+    assert captured["reference_restoration"] is False

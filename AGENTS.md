@@ -88,8 +88,13 @@ call and returns a friendly `OpResult(success=False)` if none is set.
   - `tools/catalog.py`: `search_scores`, `score_info`, `best_performance`,
     `search_traits`, `trait_info`.
   - `tools/compute.py`: `normalize_vcf`, `download_sample_genome`, `list_genomes`,
+    `vcf_metainfo` (WGS/array/gVCF + genome-build detection paired with population/
+    ancestry inference; recommends `reference_restoration` + `superpopulation`),
     `compute_prs`, `compute_prs_batch`, `compute_prs_by_trait` (curated by default;
-    `profile`/`min_match_rate`/`min_auroc`/`build`/`ancestry` filters),
+    `profile`/`min_match_rate`/`min_auroc`/`build`/`ancestry` filters). All three
+    compute tools take `reference_restoration` (default `"auto"` — detection-driven
+    absent-hom-ref recovery, F15/F22) + `genotype_input_mode`; `compute_prs_by_trait`
+    also accepts `superpopulation="auto"` (infer once, F19). Then
     `percentile`, `absolute_risk`, `assess_quality`, `compare_genomes`,
     `plot_trait_panel`. Prompts: `compute_prs_for_trait`,
     `interpret_prs_for_trait`, `interpret_prs_result`, `interpret_trait_results`.
@@ -166,14 +171,14 @@ single `F#` may appear in two files (wrapper-resolved *and* its upstream remaind
   **upstream `just-prs` library** change (or real-data verification) before the
   wrapper can fully resolve them; each notes the defensive wrapper mitigation
   already in place. Add new upstream-blocked items here, not just in code TODOs.
-  Current priorities: **F15** (genome-wide scores match only ~50% of a full WGS
-  callset — harmonization/variant-matching audit; F13 ruled out RefCall, F18 ruled
-  out build, and **F22 is the leading lead: gVCF `END` reference blocks aren't
-  expanded to dose-0 genotypes**), **F19** (ancestry coherence — *partially* resolved:
-  the percentile reference-panel ancestry is now surfaced, but per-score development
-  ancestry, sample-ancestry inference, and the coherence veto are still deferred P3),
-  and **F21** (make the trait report filterable — wrapper-actionable; also proposes a
-  `prs-trait-interpretation` skill).
+  Current priorities: **F15/F22** (the ~50% WGS coverage gap) are **resolved
+  upstream in `just-prs` 0.7.6 + wired** — reference-allele restoration
+  (`reference_restoration`, default `"auto"`) recovers absent-hom-ref loci; real-data
+  coverage re-measurement is the recommended confirmation. **F19** sample-ancestry
+  inference is now shipped + wired (`vcf_metainfo`, `superpopulation="auto"`); only
+  the 3-way score×sample×panel coherence **veto** (`K_anc`) stays deferred P3. The
+  remaining open items are **F20** (composite quality gate `Q`) and the minor **F16**
+  (associated-ID count reconciliation).
 
 ## Optional extras
 

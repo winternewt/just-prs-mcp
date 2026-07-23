@@ -91,6 +91,82 @@ class NormalizeResult(BaseModel):
     message: str = Field(description="Human-readable summary.")
 
 
+class VcfMetaInfo(BaseModel):
+    """Detected properties of a VCF / normalized genotype set.
+
+    Pairs WGS-vs-array/gVCF detection with sample genetic-ancestry (population)
+    inference so a caller can, in one call, learn the genome build, the input
+    kind, and which reference super-population applies — then feed the
+    recommendations straight into ``compute_prs*`` (``reference_restoration``)
+    and ``percentile`` / ``compute_prs_by_trait`` (``superpopulation``).
+    """
+
+    path: str = Field(description="Genotype source inspected (VCF or normalized Parquet).")
+    n_variants: int = Field(description="Number of variant rows in the genotype source.")
+    detected_genome_build: str | None = Field(
+        default=None,
+        description="Genome build read from the VCF header ('GRCh37'/'GRCh38'), or null.",
+    )
+    genotype_input_mode: str = Field(
+        description="Resolved genotype interpretation: 'variant_only', 'all_sites', or "
+        "'plink_present_only'.",
+    )
+    is_gvcf: bool = Field(
+        default=False,
+        description="True when reference-block / all-sites (gVCF) records were detected.",
+    )
+    input_type: str = Field(
+        description="Detected input kind: 'wgs', 'genotyping_array', or 'unknown'.",
+    )
+    marker_count: int = Field(description="Variant/marker count used for the input-type call.")
+    chip_id: str | None = Field(
+        default=None, description="Detected genotyping-array chip id (array input only)."
+    )
+    chip_platform: str | None = Field(
+        default=None, description="Detected chip platform label (array input only)."
+    )
+    chip_generation_label: str | None = Field(
+        default=None, description="Detected chip generation label (array input only)."
+    )
+    ancestry_panel: str | None = Field(
+        default=None, description="Reference panel used for ancestry inference (e.g. '1000g')."
+    )
+    superpopulation: str | None = Field(
+        default=None,
+        description="Inferred super-population (AFR/AMR/EAS/EUR/SAS), or null if not inferred.",
+    )
+    fine_population: str | None = Field(
+        default=None, description="Finer population call when resolution='population'."
+    )
+    ancestry_confidence: float | None = Field(
+        default=None, description="Classifier confidence for the super-population call (0-1)."
+    )
+    ancestry_coverage: float | None = Field(
+        default=None, description="Fraction of the ancestry model's sites covered by the sample."
+    )
+    ancestry_probabilities: dict[str, float] | None = Field(
+        default=None, description="Per-super-population classifier posteriors."
+    )
+    n_variants_ancestry_used: int | None = Field(
+        default=None, description="Number of sample variants used by the ancestry model."
+    )
+    ancestry_error: str | None = Field(
+        default=None, description="Why ancestry inference was skipped/failed, if it was."
+    )
+    recommended_reference_restoration: str = Field(
+        description="Scope to pass as compute_prs* reference_restoration: 'wgs', a chip id, "
+        "or 'off'.",
+    )
+    recommended_superpopulation: str | None = Field(
+        default=None,
+        description="Super-population to pass to percentile / compute_prs_by_trait, when inferred.",
+    )
+    summary: str = Field(description="Human-readable summary of the detected properties.")
+    warnings: list[str] = Field(
+        default_factory=list, description="Non-fatal caveats (e.g. ancestry inference skipped)."
+    )
+
+
 class PercentileResult(BaseModel):
     """Estimated population percentile for a PRS score."""
 

@@ -36,6 +36,7 @@ from just_prs_mcp.models import (
     TraitPanelPlot,
     TraitPRSReport,
     TraitScoreRow,
+    VcfMetaInfo,
 )
 from just_prs_mcp.settings import Settings
 
@@ -87,6 +88,160 @@ def _count_rows(parquet_path: Path) -> int:
     import polars as pl
 
     return int(pl.scan_parquet(parquet_path).select(pl.len()).collect().item())
+
+
+# Input-type thresholds (variant/marker count). A full WGS variant-only callset is
+# millions of rows; consumer genotyping arrays are ~50k–1.2M markers; below that we
+# cannot tell WGS from a targeted panel / exome subset, so restoration stays off.
+_WGS_MIN_VARIANTS = 1_200_000
+_ARRAY_MIN_VARIANTS = 50_000
+
+
+def _genotypes_lf(vcf_path: str | None, genotypes_path: str | None):
+    """Build a genotypes LazyFrame from a normalized Parquet (preferred) or a VCF.
+
+    Uses just-prs's own reader (``just_prs.vcf.read_genotypes``) so the rows match
+    exactly what ``compute_prs`` would read. Returns ``(lazyframe, source_path)``;
+    the Parquet path wins when both are given.
+    """
+    from just_prs.vcf import read_genotypes
+
+    if genotypes_path:
+        source = _require_file(genotypes_path, "Genotypes Parquet")
+    else:
+        source = _require_file(vcf_path or "", "VCF")
+    return read_genotypes(source), source
+
+
+def _detect_genotype_input_mode(genotypes_lf) -> str:
+    """Best-effort genotype-input-mode string from normalized rows.
+
+    Replicates ``just_prs.prs._infer_genotype_input_mode`` (kept private upstream):
+    gVCF / all-sites inputs carry ``<NON_REF>`` alt alleles or ``RefCall`` filters;
+    anything else is treated as variant-only. Returns a ``GenotypeInputMode`` value.
+    """
+    import polars as pl
+    from just_prs.prs import GenotypeInputMode
+
+    cols = genotypes_lf.collect_schema().names()
+    exprs = []
+    if "alt" in cols:
+        exprs.append(
+            pl.col("alt").cast(pl.Utf8).str.contains("NON_REF", literal=True).any().alias("nonref")
+        )
+    if "filter" in cols:
+        exprs.append(
+            pl.col("filter")
+            .cast(pl.Utf8)
+            .str.contains("RefCall", literal=True)
+            .any()
+            .alias("refcall")
+        )
+    if not exprs:
+        return GenotypeInputMode.VARIANT_ONLY.value
+    sample = genotypes_lf.select(exprs).limit(1).collect()
+    if any(bool(sample[c][0]) for c in sample.columns):
+        return GenotypeInputMode.ALL_SITES.value
+    return GenotypeInputMode.VARIANT_ONLY.value
+
+
+def _classify_input_type(n_variants: int) -> str:
+    """Classify a genotype set as 'wgs', 'genotyping_array', or 'unknown' by size."""
+    if n_variants >= _WGS_MIN_VARIANTS:
+        return "wgs"
+    if n_variants >= _ARRAY_MIN_VARIANTS:
+        return "genotyping_array"
+    return "unknown"
+
+
+def _detect_chip(source_path: Path, genotypes_lf):
+    """Return a just-prs ``ChipGeneration`` for array-range input (marker-count based)."""
+    from just_prs.arrays import detect_chip_generation
+
+    if source_path.suffix == ".parquet":
+        return detect_chip_generation(source_path)
+    # detect_chip_generation(Path) assumes Parquet; for a VCF pass a materialized frame.
+    return detect_chip_generation(genotypes_lf.collect())
+
+
+def _resolve_restoration_scope(value: str | bool | None, input_type: str, chip_id: str | None):
+    """Resolve the MCP ``reference_restoration`` argument to a just-prs ``RestorationScope``.
+
+    ``None``/``"auto"`` picks the scope from the detected ``input_type``: WGS → the
+    whole reference universe (``True``), a genotyping array → its ``Chip`` (when
+    resolvable, else off), unknown → off. Explicit ``off``/``wgs``/chip-id always
+    wins over detection. Mirrors the ``just_prs`` CLI vocabulary.
+    """
+    from just_prs.chip_coverage import Chip
+
+    if isinstance(value, bool):
+        return value
+    choice = "auto" if value is None else str(value).strip().lower()
+    if choice in ("off", "false", "none", ""):
+        return False
+    if choice in ("wgs", "true", "universe"):
+        return True
+    if choice == "auto":
+        if input_type == "wgs":
+            return True
+        if input_type == "genotyping_array" and chip_id:
+            try:
+                return Chip(chip_id)
+            except ValueError:
+                return False
+        return False
+    try:
+        return Chip(choice)
+    except ValueError as exc:
+        valid = ", ".join(c.value for c in Chip)
+        raise ToolError(
+            f"reference_restoration must be 'off', 'auto', 'wgs', or a chip id ({valid}); "
+            f"got {value!r}"
+        ) from exc
+
+
+def _scope_label(scope) -> str:
+    """Human/echo label for a resolved restoration scope."""
+    if scope is False:
+        return "off"
+    if scope is True:
+        return "wgs"
+    return getattr(scope, "value", str(scope))
+
+
+def _auto_scope(reference_restoration: str | bool | None, vcf_path: str | None, genotypes_path):
+    """Resolve the restoration scope, reading the genotype source only when needed.
+
+    Explicit (non-``auto``) values skip the read entirely. ``auto``/``None`` classifies
+    the input by its variant count (and, for array-range inputs,
+    ``detect_chip_generation``). Reading is best-effort: if the genotype source can't
+    be read here, restoration falls back to off and the real error surfaces from the
+    actual compute call.
+    """
+    choice = None if reference_restoration is None else str(reference_restoration).strip().lower()
+    if choice not in (None, "auto"):
+        return _resolve_restoration_scope(reference_restoration, "unknown", None)
+    try:
+        import polars as pl
+
+        lf, source = _genotypes_lf(vcf_path, genotypes_path)
+        n = int(lf.select(pl.len()).collect().item())
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 — polars raises pyo3 PanicException on bad input
+        # Classification is best-effort; on any read failure disable restoration and let
+        # the real error (if any) surface from the actual compute call.
+        return False
+    input_type = _classify_input_type(n)
+    chip_id = None
+    if input_type == "genotyping_array":
+        try:
+            chip_id = _detect_chip(source, lf).chip_id
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:  # noqa: BLE001 — chip naming is best-effort; fall back to off
+            chip_id = None
+    return _resolve_restoration_scope("auto", input_type, chip_id)
 
 
 def _percentile_result(
@@ -940,6 +1095,138 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         """
         return _scan_genome_catalog(settings)
 
+    @mcp.tool(
+        task=True,
+        annotations=ToolAnnotations(title="VCF meta-info", openWorldHint=True, **_CACHE_ONLY),
+    )
+    async def vcf_metainfo(
+        ctx: Context,
+        vcf_path: str | None = None,
+        genotypes_path: str | None = None,
+        genome_build: str | None = None,
+        panel: str | None = None,
+        resolution: str = "superpop",
+        infer_population: bool = True,
+    ) -> VcfMetaInfo:
+        """Detect a genome's build, input type (WGS/array/gVCF), and genetic ancestry.
+
+        One call that pairs **WGS-vs-array/gVCF detection** with **population
+        (super-population) inference**, so before scoring you already know: the
+        genome build (read from the VCF header), whether the input is whole-genome
+        sequencing, a consumer genotyping array (and which chip), or a gVCF /
+        all-sites callset, and the sample's inferred super-population.
+
+        Pass ``genotypes_path`` (a normalized Parquet from ``normalize_vcf`` /
+        ``download_sample_genome``) for the fast path, or a raw ``vcf_path``.
+        Genome-build detection reads the VCF header, so it is only available on the
+        ``vcf_path`` branch.
+
+        The result carries ready-to-use recommendations:
+        ``recommended_reference_restoration`` (feed to ``compute_prs`` /
+        ``compute_prs_batch`` / ``compute_prs_by_trait`` as ``reference_restoration``
+        — though those tools default to ``"auto"`` and derive the same thing) and
+        ``recommended_superpopulation`` (feed as ``superpopulation``). Set
+        ``infer_population=False`` to skip ancestry inference (it pulls a small model
+        from HuggingFace on first use). Runs as a background task.
+        """
+        import polars as pl
+
+        if not vcf_path and not genotypes_path:
+            raise ToolError("Provide vcf_path or genotypes_path.")
+
+        b = client.build(settings, genome_build)
+        warnings: list[str] = []
+
+        # Genome build is read from the VCF header — a normalized Parquet has none.
+        detected_build: str | None = None
+        if vcf_path:
+            src = _require_file(vcf_path, "VCF")
+            try:
+                from just_prs.vcf import detect_genome_build
+
+                detected_build = await run_sync(lambda: detect_genome_build(src))
+            except Exception as exc:  # noqa: BLE001 — detection is best-effort
+                warnings.append(f"Genome-build detection failed: {exc}")
+
+        await ctx.info("Reading genotypes ...")
+        lf, source = _genotypes_lf(vcf_path, genotypes_path)
+        n = await run_sync(lambda: int(lf.select(pl.len()).collect().item()))
+        mode = await run_sync(lambda: _detect_genotype_input_mode(lf))
+        is_gvcf = mode == "all_sites"
+
+        input_type = _classify_input_type(n)
+        chip = None
+        if input_type == "genotyping_array":
+            try:
+                chip = await run_sync(lambda: _detect_chip(source, lf))
+            except Exception as exc:  # noqa: BLE001 — chip naming is best-effort
+                warnings.append(f"Chip detection failed: {exc}")
+
+        # Recommended restoration scope mirrors the auto default of the compute tools.
+        scope = _resolve_restoration_scope("auto", input_type, chip.chip_id if chip else None)
+        recommended_restoration = _scope_label(scope)
+
+        # Population / ancestry inference — best-effort (network + HF model pull).
+        p = client.panel(settings, panel)
+        anc = None
+        ancestry_error: str | None = None
+        if infer_population:
+            await ctx.info(f"Inferring ancestry against panel '{p}' ...")
+            try:
+                cat = client.make_catalog(settings)
+                anc = await run_sync(
+                    lambda: cat.infer_ancestry(
+                        genotypes_lf=lf,
+                        panel=p,
+                        sample_build=detected_build or b,
+                        resolution=resolution,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 — ancestry is best-effort, never fatal
+                ancestry_error = str(exc)
+                warnings.append(f"Ancestry inference skipped: {exc}")
+        else:
+            ancestry_error = "infer_population=False"
+
+        superpop = anc.superpopulation if anc else None
+        parts = [f"{n:,} variants"]
+        if detected_build:
+            parts.append(f"build {detected_build}")
+        parts.append(f"input={input_type}")
+        if is_gvcf:
+            parts.append("gVCF/all-sites")
+        if chip:
+            parts.append(f"chip {chip.chip_id}")
+        if superpop:
+            conf = f" ({anc.confidence:.0%} conf)" if anc and anc.confidence else ""
+            parts.append(f"ancestry {superpop}{conf}")
+        parts.append(f"→ reference_restoration='{recommended_restoration}'")
+
+        return VcfMetaInfo(
+            path=str(source),
+            n_variants=n,
+            detected_genome_build=detected_build,
+            genotype_input_mode=mode,
+            is_gvcf=is_gvcf,
+            input_type=input_type,
+            marker_count=n,
+            chip_id=chip.chip_id if chip else None,
+            chip_platform=chip.platform if chip else None,
+            chip_generation_label=chip.generation_label if chip else None,
+            ancestry_panel=p if anc else None,
+            superpopulation=superpop,
+            fine_population=anc.fine_population if anc else None,
+            ancestry_confidence=anc.confidence if anc else None,
+            ancestry_coverage=anc.coverage if anc else None,
+            ancestry_probabilities=anc.probabilities if anc else None,
+            n_variants_ancestry_used=anc.n_variants_used if anc else None,
+            ancestry_error=ancestry_error,
+            recommended_reference_restoration=recommended_restoration,
+            recommended_superpopulation=superpop,
+            summary="; ".join(parts) + ".",
+            warnings=warnings,
+        )
+
     @mcp.tool(annotations=ToolAnnotations(title="Compute PRS", openWorldHint=True, **_CACHE_ONLY))
     def compute_prs(
         vcf_path: str,
@@ -947,6 +1234,9 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         genome_build: str | None = None,
         genotypes_path: str | None = None,
         attach_performance: bool = False,
+        reference_restoration: str = "auto",
+        genotype_input_mode: str = "auto",
+        infer_ancestry: bool = False,
     ) -> PRSResult:
         """Compute a polygenic risk score for one VCF against one PGS score.
 
@@ -956,11 +1246,25 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         the score, match rate, variant counts, weight-mass coverage (C_wt), trait,
         and (when data permits) a theoretical percentile.
 
+        **Reference restoration (F15/F22).** ``reference_restoration`` fills a scoring
+        variant's missing reference allele from the precomputed reference-allele
+        universe (pulled from HuggingFace on first use) so a locus the sample is
+        confidently hom-ref at scores as dose-0 instead of being dropped as
+        unscorable-absent — recovering the ~50% coverage gap on genome-wide WGS
+        scores. Default ``"auto"`` detects the input: whole-universe restoration for
+        WGS, the matching chip scope for a genotyping array, off otherwise. Pass
+        ``"off"``, ``"wgs"``, or a chip id (e.g. ``"gsa_v3"``) to force a scope. The
+        result's ``variants_ref_resolved_panel`` / ``variants_ref_resolved_fasta``
+        counters show how many loci were recovered.
+
+        Set ``infer_ancestry=True`` to also infer and attach the sample's genetic
+        ancestry (``sample_ancestry``). ``genotype_input_mode`` (``"auto"`` /
+        ``"variant_only"`` / ``"all_sites"``) controls how absent loci are read.
+
         Set ``attach_performance=True`` to embed the score's best published
         performance (effect sizes, AUROC/C-index, evaluation ancestry) on the
-        result in the same call — no separate ``best_performance`` round-trip; it
-        is honored on the ``genotypes_path`` reuse branch too (F23). The result also
-        carries ``detected_genome_build`` / ``build_mismatch`` from the VCF (F4).
+        result in the same call. The result also carries ``detected_genome_build`` /
+        ``build_mismatch`` from the VCF (F4).
 
         **Recommended follow-up:** after computing the score, call ``percentile``
         to place it on the population distribution, then call ``absolute_risk``
@@ -978,12 +1282,16 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
                 genotypes_lf = pl.scan_parquet(gpath)
             else:
                 _require_file(vcf_path, "VCF")
+            scope = _auto_scope(reference_restoration, vcf_path, genotypes_path)
             return cat.compute_prs(
                 vcf_path=vcf_path,
                 pgs_id=pgs_id,
                 genome_build=b,
+                genotype_input_mode=genotype_input_mode,
                 attach_performance=attach_performance,
                 genotypes_lf=genotypes_lf,
+                reference_restoration=scope,
+                infer_ancestry=infer_ancestry,
             )
         except ToolError:
             raise
@@ -1000,6 +1308,8 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         ctx: Context,
         genome_build: str | None = None,
         attach_performance: bool = False,
+        reference_restoration: str = "auto",
+        genotype_input_mode: str = "auto",
     ) -> list[PRSResult]:
         """Compute PRS for one VCF against many PGS scores (background task).
 
@@ -1007,18 +1317,30 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         scoring caches across scores. Returns one result per PGS ID. Set
         ``attach_performance=True`` to embed each score's best published
         performance on its result in the same pass.
+
+        ``reference_restoration`` (default ``"auto"``) recovers absent-hom-ref
+        coverage on WGS/array input — see ``compute_prs``; the reference-allele
+        universe is resolved once and reused across every score. ``genotype_input_mode``
+        (``"auto"`` / ``"variant_only"`` / ``"all_sites"``) controls how absent loci
+        are read.
         """
         b = client.build(settings, genome_build)
         cat = client.make_catalog(settings)
         _require_file(vcf_path, "VCF")
+        scope = await run_sync(lambda: _auto_scope(reference_restoration, vcf_path, None))
 
-        await ctx.info(f"Batch-scoring {len(pgs_ids)} PGS IDs against {Path(vcf_path).name}")
+        await ctx.info(
+            f"Batch-scoring {len(pgs_ids)} PGS IDs against {Path(vcf_path).name} "
+            f"(reference_restoration={_scope_label(scope)})"
+        )
         batch = await run_sync(
             lambda: cat.compute_prs_batch(
                 vcf_path=vcf_path,
                 pgs_ids=pgs_ids,
                 genome_build=b,
+                genotype_input_mode=genotype_input_mode,
                 attach_performance=attach_performance,
+                reference_restoration=scope,
             )
         )
         # compute_prs_batch returns a PRSBatchResult (results + per-score outcomes);
@@ -1047,6 +1369,8 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         min_auroc: float | None = None,
         build: str | None = None,
         ancestry: str | None = None,
+        reference_restoration: str = "auto",
+        genotype_input_mode: str = "auto",
     ) -> TraitPRSReport:
         """Compute the PRS scores associated with a trait ontology ID.
 
@@ -1073,6 +1397,13 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         reporting the count. Trait-level counts and ``mean_match_rate`` always
         reflect every computed score, so both filtering and trimming are explicit,
         never silent.
+
+        **Reference restoration & ancestry.** ``reference_restoration`` (default
+        ``"auto"``) recovers absent-hom-ref coverage on WGS/array input (see
+        ``compute_prs``; the universe is resolved once for the whole panel).
+        ``superpopulation="auto"`` infers the sample's ancestry once and uses it for
+        every percentile (falling back to EUR with a warning if inference fails) —
+        otherwise pass an explicit 1000G code (AFR/AMR/EAS/EUR/SAS).
         """
         if profile not in ("curated", "all"):
             raise ToolError("profile must be 'curated' or 'all'.")
@@ -1108,6 +1439,33 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         else:
             _require_file(vcf_path, "VCF")
 
+        scope = await run_sync(lambda: _auto_scope(reference_restoration, vcf_path, genotypes_path))
+
+        # superpopulation="auto": infer the sample's ancestry once and reuse for every
+        # percentile (F19). Best-effort — fall back to EUR with a warning on failure.
+        resolved_superpop = superpopulation
+        ancestry_note: str | None = None
+        if superpopulation.strip().lower() == "auto":
+            anc_source = genotypes_path or vcf_path
+            try:
+                anc = await run_sync(
+                    lambda: client.make_catalog(settings).infer_ancestry(
+                        genotypes_path=anc_source,
+                        panel=client.panel(settings, panel),
+                        sample_build=b,
+                    )
+                )
+                resolved_superpop = anc.superpopulation
+                ancestry_note = (
+                    f"inferred ancestry {resolved_superpop} "
+                    f"({anc.confidence:.0%} conf) for percentiles"
+                )
+                await ctx.info(ancestry_note)
+            except Exception as exc:  # noqa: BLE001 — ancestry is best-effort
+                resolved_superpop = "EUR"
+                ancestry_note = f"ancestry inference failed ({exc}); defaulted to EUR"
+                await ctx.info(ancestry_note)
+
         rows: list[TraitScoreRow] = []
         meta_by_id: dict[str, dict] = {}
         detected_genome_build: str | None = None
@@ -1118,8 +1476,10 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
                     vcf_path=vcf_path,
                     pgs_ids=selected_ids,
                     genome_build=b,
+                    genotype_input_mode=genotype_input_mode,
                     genotypes_lf=genotypes_lf,
                     attach_performance=interpret,
+                    reference_restoration=scope,
                 )
             )
             by_id = {result.pgs_id: result for result in batch.results}
@@ -1148,7 +1508,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
                         settings=settings,
                         result=result,
                         interpret=interpret,
-                        superpopulation=superpopulation,
+                        superpopulation=resolved_superpop,
                         panel=panel,
                         meta=meta_by_id.get(pgs_id),
                     )
@@ -1189,6 +1549,9 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         )
         if mean_match_rate is not None:
             summary += f"; mean coverage {mean_match_rate:.0%}, {n_reliable} reliable percentile(s)"
+        summary += f"; reference_restoration={_scope_label(scope)}"
+        if ancestry_note:
+            summary += f"; {ancestry_note}"
         if filter_summary:
             summary += f"; {filter_summary}"
         if n_omitted:

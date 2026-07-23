@@ -1,11 +1,18 @@
 [project]
 name = "just-prs-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "An MCP server wrapping just-prs — PGS Catalog search and polygenic risk score computation"
 readme = "README.md"
 requires-python = ">=3.13"
 license = { file = "LICENSE" }
-authors = [{ name = "Anton Kulaga", email = "anton.kulaga@uni-rostock.de" }]
+authors = [
+    { name = "Anton Kulaga", email = "anton.kulaga@uni-rostock.de" },
+    { name = "Newton Winter", email = "isoutthere@gmail.com" },
+]
+maintainers = [
+    { name = "Anton Kulaga", email = "anton.kulaga@uni-rostock.de" },
+    { name = "Newton Winter", email = "isoutthere@gmail.com" },
+]
 keywords = ["mcp", "fastmcp", "prs", "pgs-catalog", "polygenic-risk-score", "genomics"]
 
 dependencies = [

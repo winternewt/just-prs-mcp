@@ -3,7 +3,7 @@
     "just-prs": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["just-prs-mcp@0.2.0", "stdio"],
+      "args": ["just-prs-mcp@0.3.0", "stdio"],
       "env": {
         "PRS_MCP_MODE": "essentials"
       }

@@ -11,6 +11,7 @@ ESSENTIALS = {
     "normalize_vcf",
     "download_sample_genome",
     "list_genomes",
+    "vcf_metainfo",
     "compute_prs",
     "compute_prs_batch",
     "compute_prs_by_trait",

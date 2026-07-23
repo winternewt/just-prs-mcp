@@ -7,7 +7,7 @@ upstream **just-prs library** change are tracked separately in
 mitigation, that mitigation is recorded below and the entry cross-links the
 upstream tracker.
 
-Ordered by finding number. Date of last sweep: 2026-06-22.
+Ordered by finding number. Date of last sweep: 2026-07-23.
 
 **2026-06-22 — `just-prs` 0.4.8 upstream landing.** The scoring-foundations library
 fixes for **F9** (percentile reliability metadata), **F10**, **F11**, and **F12** were
@@ -26,6 +26,14 @@ recorded there. This sweep also fixed a latent wrapper bug: `compute_prs_batch` 
 `PRSBatchResult`, not a bare `list[PRSResult]` (since the 0.4.8 batch change), so the
 batch tool and by-trait report now read `.results` / `.outcomes` instead of iterating the
 model directly.
+
+**2026-07-23 — `just-prs` 0.7.6 landing.** Reference-allele restoration (**F15** and its
+gVCF lead **F22**) and sample genetic-ancestry inference (the sample slice of **F19**)
+shipped upstream, were pinned, and wired into the wrapper — all three moved/added here
+(F19 keeps only the `K_anc` coherence veto in the pending tracker). New in the wrapper: a
+`vcf_metainfo` tool pairing WGS/array/gVCF + build detection with ancestry inference, and
+`reference_restoration="auto"` (plus `superpopulation="auto"` on the by-trait tool)
+across the compute tools.
 
 ---
 
@@ -199,6 +207,48 @@ count. `TraitPRSReport` now also carries `n_reliable`, `mean_match_rate`,
 `n_returned`, and `n_omitted`, so the trait-level rollup always reflects **every**
 score even when rows are trimmed — trimming is explicit, never silent. Verified by
 `test_compute_prs_by_trait_top_n_trims_and_ranks`.
+
+## F15 — Genome-wide WGS coverage recovered via reference-allele restoration *(wrapper wired; upstream landed in 0.7.6)*
+
+The ~50% coverage gap on genome-wide scores against a full WGS callset — a scoring
+variant the sample is confidently hom-ref at was counted *unmatched* because the
+variant-only VCF never emits a row for it — is closed by **reference-allele
+restoration** in `just-prs` 0.7.6. It resolves the REF base at absent scoring positions
+from the reference-panel `.pvar` and the GRCh38 FASTA universe (HF-pulled, cached), so
+those loci score as dose-0/2 within a scope instead of falling into
+`variants_unscorable_absent`. **Wrapper:** `compute_prs`, `compute_prs_batch`, and
+`compute_prs_by_trait` take `reference_restoration` defaulting to `"auto"` —
+`_auto_scope` / `_resolve_restoration_scope` (`tools/compute.py`) pick whole-universe
+restoration for WGS, the matching `Chip` for a genotyping array, off otherwise; the
+resolved scope is echoed in the result/summary. The `PRSResult`
+`variants_ref_resolved_panel` / `variants_ref_resolved_fasta` counters quantify the
+recovery. F13 (RefCall) and F18 (build) were previously ruled out as the driver. *One
+open confirmation remains in `just-prs-pending-fixes.md`: real-data re-measurement that
+WGS coverage actually climbs toward ~100%.* Helper units:
+`test_resolve_restoration_scope_vocabulary`, `test_classify_input_type_thresholds`;
+threading: `test_compute_prs_threads_reference_restoration`.
+
+## F22 — Absent hom-ref / gVCF `END` blocks recovered by restoration *(closed with F15; 0.7.6)*
+
+Closed by the same reference-allele restoration as F15: an absent-but-confidently-hom-ref
+scoring position (including one inside an unexpanded gVCF `END` reference block, which is
+what made a gVCF give no coverage benefit over a plain VCF) is now recovered as dose-0/2
+within the chosen scope. No separate wrapper work beyond the `reference_restoration`
+wiring above; the historical gVCF diagnosis lives in the pending-fixes tracker for
+reference.
+
+## F19 (sample slice) — Sample ancestry inferred and paired with WGS detection *(wrapper wired; upstream landed in 0.7.6)*
+
+The sample genetic-ancestry half of F19 shipped: `PRSCatalog.infer_ancestry` (pure-Python,
+HF-pulled model, no plink2/peddy/somalier) infers a super-population from a VCF/parquet.
+**Wrapper:** the new **`vcf_metainfo`** essentials tool pairs WGS-vs-array/gVCF detection
+(`_classify_input_type` + `detect_chip_generation`, genotype-input-mode via
+`_detect_genotype_input_mode`, build via `detect_genome_build`) with ancestry inference and
+returns `recommended_reference_restoration` + `recommended_superpopulation`
+(`VcfMetaInfo`, `models.py`). `compute_prs_by_trait(superpopulation="auto")` infers once and
+uses it for every percentile; `compute_prs(infer_ancestry=True)` attaches `sample_ancestry`.
+Verified by `test_vcf_metainfo_pairs_input_and_ancestry` and the mode-gating test. *Only the
+3-way coherence veto (`K_anc`) remains in `just-prs-pending-fixes.md`.*
 
 ## F17 — Zenodo sample-genome download works *(test passed — recorded)*
 
