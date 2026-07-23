@@ -25,14 +25,22 @@ below) rather than improvising.
 1. **Resolve the trait.** `search_traits` / `trait_info` → the ontology ID (EFO
    or MONDO). If several match, confirm which one with the user.
 2. **Confirm ancestry.** Percentiles are only meaningful when the reference
-   panel matches the person's genetic ancestry. Ask (or note the default EUR
-   assumption) and pass it as `superpopulation`. Flag mismatches; never hide them.
+   panel matches the person's genetic ancestry. Call `vcf_metainfo(vcf_path)`
+   first — it detects WGS/array/gVCF + genome build and infers the sample's
+   super-population in one pass, returning `recommended_superpopulation` and
+   `recommended_reference_restoration`. Pass `superpopulation="auto"` to
+   `compute_prs_by_trait` to have it infer ancestry itself (once, reused for
+   every percentile) instead — either way, flag ancestry mismatches to the
+   user; never hide them.
 3. **Curated by-trait computation.** Call
    `compute_prs_by_trait(trait_id, vcf_path, interpret=True, profile="curated",
-   superpopulation=<ancestry>)`. The curated profile already drops toy scores
-   (<10 variants), no-performance-evidence scores, and below-C_wt-floor coverage,
-   and de-dups score families. Read `filter_summary` / `n_filtered` and tell the
-   user what was excluded and why. Use `profile="all"` only if explicitly asked.
+   superpopulation=<ancestry or "auto">)`. `reference_restoration` defaults to
+   `"auto"`, which recovers absent-hom-ref coverage on WGS/array input (closes
+   most of the ~50% WGS coverage gap — see caveats below). The curated profile
+   already drops toy scores (<10 variants), no-performance-evidence scores, and
+   below-C_wt-floor coverage, and de-dups score families. Read `filter_summary`
+   / `n_filtered` and tell the user what was excluded and why. Use
+   `profile="all"` only if explicitly asked.
 4. **Read shortlist concordance.** Judge whether the surviving high-quality
    models *agree* on the percentile — a tight cluster of `percentile_reliable`
    models with healthy `weight_mass_coverage` (C_wt) is a strong read; a wide
@@ -59,9 +67,13 @@ confidence → context & actions). Clarity and honesty over length.
 
 ## Caveats baked into the data (know these)
 
-- **Coverage (F15, upstream):** genome-wide scores currently match only ~50% of
-  a full WGS callset, so many percentiles are coverage-deflated. `C_wt` /
-  `percentile_reliable` are your honesty signals — lean on them.
-- **Development ancestry (F19, upstream):** a score's *training* ancestry isn't
-  exposed yet; only the reference-panel ancestry (`reference_panel_ancestry`) is.
-  Mention this limit when ancestry coherence matters.
+- **Coverage (F15/F22, resolved upstream + wired):** genome-wide scores used to
+  match only ~50% of a full WGS callset from absent hom-ref genotypes;
+  `reference_restoration="auto"` now recovers most of that gap. `C_wt` /
+  `percentile_reliable` remain your honesty signals for whatever coverage is
+  left — lean on them, and mention the recovery when reporting coverage.
+- **Development ancestry (F19, partially resolved):** sample-ancestry inference
+  (`vcf_metainfo`, `superpopulation="auto"`) and the reference-panel ancestry
+  (`reference_panel_ancestry`) are both surfaced now. A score's *training*
+  ancestry still isn't exposed, and the 3-way score×sample×panel coherence
+  veto is deferred — mention this limit when ancestry coherence matters.

@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "just-prs",
   "displayName": "just-prs: Polygenic Risk Scores",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Search the PGS Catalog, compute polygenic risk scores, and produce evidence-aware trait interpretations.",
   "author": {
     "name": "Anton Kulaga"

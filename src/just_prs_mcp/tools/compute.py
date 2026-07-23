@@ -1360,7 +1360,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         genome_build: str | None = None,
         include_children: bool = False,
         limit: int | None = None,
-        interpret: bool = False,
+        interpret: bool = True,
         superpopulation: str = "EUR",
         panel: str | None = None,
         top_n: int | None = None,
@@ -1377,6 +1377,12 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         ``trait_id`` may be an EFO or MONDO identifier. Set ``include_children``
         to also score PGS IDs associated through descendant traits. ``limit`` caps
         how many scores are *computed* and reports skipped IDs explicitly.
+
+        **Interpretation:** ``interpret=True`` (default) places each score on the
+        population distribution — per-row ``percentile`` (reference-panel method,
+        panel defaults to the server's, e.g. 1000g), ``percentile_reliable``, and a
+        quality label. Set ``interpret=False`` for raw scores only (faster, no
+        percentile lookups); the report then flags that percentiles were omitted.
 
         **Profile (curation):** ``profile="curated"`` (default) returns an
         interpreted *shortlist* — it applies live criteria (drops toy scores
@@ -1550,6 +1556,11 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         if mean_match_rate is not None:
             summary += f"; mean coverage {mean_match_rate:.0%}, {n_reliable} reliable percentile(s)"
         summary += f"; reference_restoration={_scope_label(scope)}"
+        if not interpret and n_scored:
+            summary += (
+                "; percentiles omitted (interpret=False) — re-run with interpret=True to place "
+                "each score on the population distribution and get reliability/quality"
+            )
         if ancestry_note:
             summary += f"; {ancestry_note}"
         if filter_summary:

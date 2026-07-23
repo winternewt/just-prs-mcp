@@ -221,9 +221,19 @@ async def test_compute_prs_by_trait_top_n_trims_and_ranks(essentials_client, mon
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
         # profile="all": exercise top_n trimming itself, not the curated criteria.
-        {"trait_id": "MONDO_0005148", "vcf_path": str(vcf), "top_n": 2, "profile": "all"},
+        # interpret=False: this test is about ranking/trimming, not percentiles — and it
+        # also exercises the interpret=False breadcrumb.
+        {
+            "trait_id": "MONDO_0005148",
+            "vcf_path": str(vcf),
+            "top_n": 2,
+            "profile": "all",
+            "interpret": False,
+        },
     )
     report = result.data
+    # Opting out of interpretation is flagged, not silent (the message-(6) footgun).
+    assert "interpret=True" in report.summary
 
     assert report.n_scored == 3
     assert report.n_returned == 2
