@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     transport: str = "stdio"
     host: str = "127.0.0.1"
     port: int = 3011
+    # Public origin for Streamable HTTP (no trailing slash). Trait HTML reports
+    # return ``html_url`` at ``{public_base_url}/reports/<file>``. The ``http`` /
+    # ``sse`` CLI commands fill this from the bind address — no extra config.
+    # Set explicitly only behind a reverse proxy.
+    public_base_url: str | None = None
 
     # Agno agent (dev-only; the MCP server itself needs none of these).
     agent_api_key: str | None = None

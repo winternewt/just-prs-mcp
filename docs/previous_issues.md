@@ -388,15 +388,11 @@ note (`server.py`); (2) `compute_prs_by_trait` emits a `needs_extended` breadcru
 knob (`min_match_rate` / `min_auroc`); (3) **AGENTS.md** gained an explicit mode→tool map.
 Verified by `test_compute_prs_by_trait_raw_knobs_set_needs_extended` and the modes tests.
 
-## F27 — Plotting via a Plotly figure spec (client renders) *(resolved; richer chart upstream)*
+## F27 — Plotting via just-prs trait HTML *(resolved; richer chart upstream)*
 
-`plot_trait_panel(result_path, include_html=False)` (`tools/compute.py`) reads a saved
-`TraitPRSReport` and returns a `TraitPanelPlot` carrying a **Plotly figure dict**
-({data, layout}) — a theoretical normal curve with one marker per scored model at its
-percentile, marker shape = quality tier and color = reliability/outlier, mirroring
-prs-ui's `bell_curve` (`_bell_marker` / `_trait_panel_figure`, reimplemented locally since
-prs-ui is a separate Reflex app — no import). `include_html=True` also returns a
-self-contained HTML page (CDN plotly.js). JSON over server-rendered PNG keeps the figure
-editable client-side and the server render-dependency-free. The richer empirical-cohort
-histogram is deferred upstream (`just-prs-pending-fixes.md` F27). Verified by
-`test_plot_trait_panel_builds_plotly_figure`.
+`plot_trait_panel(result_paths)` and `compute_prs_by_trait` write the same standalone
+report as ``prs plot trait -o intel_o_family.html`` via `just_prs.viz.plot_trait_scores`
++ `save_trait_report`. The MCP return is ``html_path`` (stdio-friendly: the LLM opens
+the file, it does not paste HTML). Homemade Plotly JSON was removed. The richer
+empirical-cohort histogram is still deferred upstream (`just-prs-pending-fixes.md` F27).
+Verified by `test_plot_trait_panel_writes_just_prs_html`.

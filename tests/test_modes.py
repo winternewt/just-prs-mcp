@@ -18,6 +18,9 @@ ESSENTIALS = {
     "percentile",
     "absolute_risk",
     "assess_quality",
+    "compare_genomes",
+    "build_prs_prompt",
+    "plot_trait_panel",
 }
 
 EXTENDED_ONLY = {
@@ -71,13 +74,23 @@ async def test_tool_annotations_distinguish_analysis_from_writes(
     essentials = {tool.name: tool for tool in await essentials_client.list_tools()}
     extended = {tool.name: tool for tool in await extended_client.list_tools()}
 
-    for name in ("search_scores", "compute_prs", "plot_trait_panel"):
+    for name in (
+        "search_scores",
+        "compute_prs",
+        "compare_genomes",
+        "build_prs_prompt",
+    ):
         annotations = essentials[name].annotations
         assert annotations and annotations.readOnlyHint is True
         assert annotations.destructiveHint is False
         assert annotations.idempotentHint is True
 
-    for name in ("normalize_vcf", "download_sample_genome", "compute_prs_by_trait"):
+    for name in (
+        "normalize_vcf",
+        "download_sample_genome",
+        "compute_prs_by_trait",
+        "plot_trait_panel",
+    ):
         annotations = essentials[name].annotations
         assert annotations and annotations.readOnlyHint is False
         assert annotations.destructiveHint is False
@@ -87,3 +100,19 @@ async def test_tool_annotations_distinguish_analysis_from_writes(
         annotations = extended[name].annotations
         assert annotations and annotations.readOnlyHint is False
         assert annotations.destructiveHint is False
+
+
+async def test_html_report_tools_require_url_in_description(essentials_client):
+    """LLMs must see an explicit html_url delivery rule on the tools they list."""
+    from just_prs_mcp.tools.compute import _HTML_REPORT_DELIVERY
+
+    tools = {tool.name: tool for tool in await essentials_client.list_tools()}
+    for name in ("compute_prs_by_trait", "plot_trait_panel"):
+        tool = tools[name]
+        assert tool.annotations and "html_url" in (tool.annotations.title or "")
+        assert _HTML_REPORT_DELIVERY in (tool.description or "")
+        schema = getattr(tool, "outputSchema", None) or getattr(tool, "output_schema", None) or {}
+        html_url = (schema.get("properties") or {}).get("html_url") or {}
+        description = html_url.get("description") or ""
+        assert "REQUIRED when set" in description
+        assert "markdown link" in description

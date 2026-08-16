@@ -1,12 +1,12 @@
 ---
 name: prs-trait-interpretation
 description: >-
-  Produce an interpretable polygenic-risk read for one trait from a personal
-  genome VCF using the just-prs MCP server. Use when a user asks to "compute
-  PRS for <trait>", "what's my genetic risk for <trait>", or to turn a big
-  by-trait score panel into a trustworthy shortlist. Thin wrapper over the
-  server's `interpret_prs_for_trait` MCP prompt — the methodology lives there
-  so every client gets it; this skill is the Claude Code entry point.
+  Produce an interpretable polygenic-risk read for one trait from one or more
+  personal genome VCFs using the just-prs MCP server. Use when a user asks to
+  "compute PRS for <trait>", "what's my genetic risk for <trait>", "compare
+  Anton and Livia on <trait>", or to turn a by-trait score panel into a
+  trustworthy shortlist. Thin wrapper over `interpret_prs_for_trait` and
+  `build_prs_prompt`.
 ---
 
 # PRS trait interpretation
@@ -14,56 +14,60 @@ description: >-
 A raw by-trait PRS panel can be 100+ scores whose percentiles for the *same
 person on the same trait* span the full 0–100 range — mostly a
 coverage/ancestry artifact, not real signal. Do **not** dump the panel. Trim it
-to a trustworthy shortlist and report the consensus.
+to a trustworthy shortlist and report the consensus. When several genomes are
+in play, compare **medians** (via `compare_genomes`), not a single "best" model.
 
 The canonical methodology is the server-side MCP prompt
-**`interpret_prs_for_trait`** (just-prs-web). Invoke it (or follow its 5 stages
-below) rather than improvising.
+**`interpret_prs_for_trait`**. The reusable write-up text is
+**`build_prs_prompt`** (same output as `prs prompt` / the UI Ask-AI buttons).
 
-## The 5-stage recipe
+## The recipe
 
 1. **Resolve the trait.** `search_traits` / `trait_info` → the ontology ID (EFO
    or MONDO). If several match, confirm which one with the user.
 2. **Confirm ancestry.** Percentiles are only meaningful when the reference
-   panel matches the person's genetic ancestry. Call `vcf_metainfo(vcf_path)`
-   first — it detects WGS/array/gVCF + genome build and infers the sample's
-   super-population in one pass, returning `recommended_superpopulation` and
-   `recommended_reference_restoration`. Pass `superpopulation="auto"` to
-   `compute_prs_by_trait` to have it infer ancestry itself (once, reused for
-   every percentile) instead — either way, flag ancestry mismatches to the
-   user; never hide them.
-3. **Curated by-trait computation.** Call
-   `compute_prs_by_trait(trait_id, vcf_path, interpret=True, profile="curated",
-   superpopulation=<ancestry or "auto">)`. `reference_restoration` defaults to
-   `"auto"`, which recovers absent-hom-ref coverage on WGS/array input (closes
-   most of the ~50% WGS coverage gap — see caveats below). The curated profile
-   already drops toy scores (<10 variants), no-performance-evidence scores, and
-   below-C_wt-floor coverage, and de-dups score families. Read `filter_summary`
-   / `n_filtered` and tell the user what was excluded and why. Use
-   `profile="all"` only if explicitly asked.
-4. **Read shortlist concordance.** Judge whether the surviving high-quality
-   models *agree* on the percentile — a tight cluster of `percentile_reliable`
-   models with healthy `weight_mass_coverage` (C_wt) is a strong read; a wide
-   spread is weak. Don't over-index on the single best model.
-5. **State caveats.** Be explicit about coverage, ancestry match, quality tier,
-   and that a PRS is one predisposition factor among many (lifestyle,
-   environment, other genetics) — not a diagnosis. For disease traits with a
-   z-score, call `absolute_risk` to translate the percentile into a concrete
-   lifetime probability.
+   panel matches each person's genetic ancestry. Call `vcf_metainfo` first —
+   it detects WGS/array/gVCF + genome build and infers the sample's
+   super-population, returning `recommended_superpopulation` and
+   `recommended_reference_restoration`. Or pass `superpopulation="auto"` to
+   `compute_prs_by_trait` to infer ancestry once per genome. Flag mismatches;
+   never hide them.
+3. **Curated by-trait computation.** Always a list — one genome is fine:
+   `compute_prs_by_trait(trait_id, samples=["Anton=<path>"], profile="curated",
+   superpopulation=<ancestry or "auto">)`. Several genomes:
+   `samples=["Anton=<path>", "Livia=<path>"]`. `interpret` defaults to True.
+   `reference_restoration` defaults to `"auto"` (recovers absent-hom-ref
+   coverage on WGS/array). Read each report's `filter_summary` / `n_filtered`.
+   Use `profile="all"` only if explicitly asked.
+4. **Compare when there are 2+ genomes.** Pass the returned `result_paths` to
+   `compare_genomes`. The headline number is the **median** in-scope percentile.
+   Do not declare a winner until you know whether a high percentile is favorable
+   for this trait.
+5. **Read shortlist concordance.** Do the surviving high-quality models agree?
+   Note `weight_mass_coverage` (C_wt) and `percentile_reliable`.
+6. **Reusable write-up.** `build_prs_prompt(result_paths=...)` — follow that
+   prompt (or `interpret_trait_results`). For one PGS ID use `kind="score"`.
+7. **State caveats.** Coverage, ancestry match, quality tier, and that a PRS is
+   one predisposition factor among many — not a diagnosis. For disease traits
+   with a z-score, call `absolute_risk`.
 
-## Visualizing the panel (optional)
+## Visualizing the panel (required when a report exists)
 
-`compute_prs_by_trait` auto-saves the report to disk and returns its
-`result_path`. Pass that to **`plot_trait_panel(result_path, include_html=True)`**
-to get a Plotly figure spec (markers = models on a reference normal curve; shape
-= quality tier, color = reliability/outlier) and a self-contained HTML page you
-can save and open in a browser.
+`compute_prs_by_trait` auto-saves every genome and returns `result_paths`.
+Pass that list to **`plot_trait_panel(result_paths)`** — it writes the
+just-prs HTML report (`prs plot trait -o *.html`). `compute_prs_by_trait`
+also returns the same fields when models have percentiles.
+
+**REQUIRED:** if the tool result has **`html_url`** (Streamable HTTP, same
+origin `/reports/<file>`, no extra config), your reply MUST include that
+exact URL as a markdown link and tell the user to open it. Do not skip the
+link. If only **`html_path`** is set (stdio), tell the user to open the
+file. Never paste the HTML.
 
 ## Write-up
 
-Summarize for a citizen scientist. The `interpret_trait_results` MCP prompt
-gives a good structure (verdict → model agreement → what the percentile means →
-confidence → context & actions). Clarity and honesty over length.
+Prefer the prompt from `build_prs_prompt` over improvising. Clarity and honesty
+over length.
 
 ## Caveats baked into the data (know these)
 

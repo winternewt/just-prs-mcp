@@ -26,7 +26,7 @@ For testing, benchmarking, or demonstration purposes, two public whole-genome se
 If you are asked to demonstrate or test any PRS computation or VCF normalization, you can download and use these genomes automatically:
 1. Call `download_sample_genome(sample="anton")` or `download_sample_genome(sample="livia")`.
 2. The tool runs as a background task. It **auto-normalizes by default** (`auto_normalize=True`), so on success `data` carries both `path` (raw VCF) and `normalized_path` (compute-ready Parquet) — no separate `normalize_vcf` call needed. Pass `auto_normalize=False` for the raw VCF only.
-3. Pass `data["normalized_path"]` to `compute_prs` / `compute_prs_batch` (as `genotypes_path`) to compute Polygenic Risk Scores.
+3. Pass `data["normalized_path"]` to `compute_prs` / `compute_prs_batch` (as `genotypes_path`), or to `compute_prs_by_trait` as `samples=["Label=<normalized_path>"]` (one genome is a one-element list).
 
 Both the download and the normalization are idempotent (size-matched VCF / existing Parquet are reused; `reused_cache` / `normalized_reused` flag the hit). A user's own **local** VCF still needs an explicit `normalize_vcf` call — only the sample-download path folds it in.
 
@@ -90,13 +90,14 @@ call and returns a friendly `OpResult(success=False)` if none is set.
   - `tools/compute.py`: `normalize_vcf`, `download_sample_genome`, `list_genomes`,
     `vcf_metainfo` (WGS/array/gVCF + genome-build detection paired with population/
     ancestry inference; recommends `reference_restoration` + `superpopulation`),
-    `compute_prs`, `compute_prs_batch`, `compute_prs_by_trait` (curated by default;
-    `profile`/`min_match_rate`/`min_auroc`/`build`/`ancestry` filters). All three
-    compute tools take `reference_restoration` (default `"auto"` — detection-driven
-    absent-hom-ref recovery, F15/F22) + `genotype_input_mode`; `compute_prs_by_trait`
-    also accepts `superpopulation="auto"` (infer once, F19). Then
+    `compute_prs`, `compute_prs_batch`, `compute_prs_by_trait` (`samples` is always
+    a 1+ list; curated by default; `profile`/`min_match_rate`/`min_auroc`/`build`/
+    `ancestry` filters). All three compute tools take `reference_restoration`
+    (default `"auto"` — detection-driven absent-hom-ref recovery, F15/F22) +
+    `genotype_input_mode`; `compute_prs_by_trait` also accepts
+    `superpopulation="auto"` (infer once per genome, F19). Then
     `percentile`, `absolute_risk`, `assess_quality`, `compare_genomes`,
-    `plot_trait_panel`. Prompts: `compute_prs_for_trait`,
+    `build_prs_prompt`, `plot_trait_panel`. Prompts: `compute_prs_for_trait`,
     `interpret_prs_for_trait`, `interpret_prs_result`, `interpret_trait_results`.
 - **Extended only (`PRS_MCP_MODE=extended` / `--mode extended`):**
   - `tools/extended.py`: `normalize_array`, `download_scoring_file`,
@@ -132,10 +133,11 @@ client→server VCF upload/fetch tool — see dogfooding F24 (privacy/compliance
   → return `OpResult(success=False)` (or a clear `ToolError` for `pgenlib`).
 - Server-side logs use stdlib `logging` and **must** go to stderr
   (`logging_setup.py`); client-facing messages use `ctx.info`/`ctx.report_progress`.
-- Pin to the **installed** just-prs API (currently 0.7.6) — verify signatures
+- Pin to the **installed** just-prs API (currently >=0.9.0) — verify signatures
   against the installed wheel, not an unpublished source tree (they can diverge
   under the same version number). E.g. `PRSCatalog.compute_prs_batch` returns a
-  `PRSBatchResult` and accepts `genotypes_lf`.
+  `PRSBatchResult` and accepts `genotypes_lf`. Multi-sample prompts come from
+  `just_prs.viz.build_prs_ai_prompt(..., multi_user_results=...)`.
 - Line length 100; ruff rules in `pyproject.toml`.
 
 ## Testing notes
@@ -145,6 +147,12 @@ cover the **MCP wiring** (registration, mode gating, structured output, error
 handling) and pure-logic tools (`assess_quality`) — **not** just-prs correctness,
 which has its own real-data suite. Keep tests network-free; mark any genuine
 round-trip `@pytest.mark.network`.
+
+Agno natural-query tests live in `tests/test_agent.py` (`@pytest.mark.integration`).
+They drive the real MCP tool surface through an LLM — never wrap `just-prs`
+directly. Catalog-only: `uv run pytest tests/test_agent.py -m "integration and not slow"`.
+Full two-genome scoring: add `and slow` (needs `PRS_MCP_AGENT_API_KEY` + network).
+Assert both the reply **and** the tool calls (`samples` / `result_paths` lists).
 
 ## Background tasks
 

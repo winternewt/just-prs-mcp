@@ -71,23 +71,43 @@ flowchart LR
 | Build scripts, notebooks, pipelines, or a browser UI directly | [just-prs](https://github.com/dna-seq/just-prs) |
 | Evaluate quickly without personal genomic data | [Public test genomes](#test-genomes-quick-play) |
 
-## What can you do with it?
+## What can you ask?
+
+These are queries an MCP client can resolve with the current tools. One genome
+is always a one-element `samples` list; two or more people use the same tools
+with a longer list. `compute_prs_by_trait` interprets percentiles by default.
 
 ```text
-"Search the PGS Catalog for type 2 diabetes models and explain which are best supported."
+"Search the PGS Catalog for type 2 diabetes and explain which models are best supported."
 
-"Normalize this local VCF, compute PRS for coronary artery disease, and report
-the match rate, percentile, reference population, and absolute-risk context."
+"Download Anton's public genome and compute a curated PRS for type 2 diabetes.
+Give me the HTML report link and say which models agree."
 
-"Run every suitable model for this trait and show where the models agree or conflict."
+"What's Livia's genetic predisposition for venous thromboembolism? Include
+absolute risk, not just a percentile."
 
-"Compare the same trait across Anton's and Livia's public genomes."
+"Compare Anton and Livia on intelligence. Use the median of usable models,
+check whether a high percentile is favorable, and open the overlay HTML report."
 
-"List the available reference panels and score these PGS IDs in a batch."
+"Detect the build and ancestry of this VCF, then score coronary artery disease
+with superpopulation=auto."
+
+"Normalize ~/data/me.vcf.gz, list cached genomes, and compute BMI PRS for
+samples=['Me=<normalized parquet>']."
+
+"I already have result JSON from a previous run — plot the trait panel and
+build the Ask-AI write-up from those result_paths."
+
+"Score this genome against PGS000337 only, then give the percentile and quality."
 ```
 
-The client chooses the tools and preserves the provenance of the result. You can
-also call every tool directly from your own MCP application.
+Over **stdio**, the client should tell you to open `html_path`. Over
+**Streamable HTTP** (`just-prs-mcp http`), the same page is at `html_url`
+(`GET /reports/<file>` on the MCP origin — no extra config). The model must
+quote that URL; it must not paste the HTML.
+
+The client chooses the tools and keeps the provenance (PGS IDs, match rates,
+quality, ancestry). You can also call every tool from your own MCP application.
 
 ## Connect Claude, Cursor, or another MCP client
 
@@ -107,7 +127,7 @@ claude mcp list
 Use a pinned version in reproducible research environments:
 
 ```bash
-claude mcp add just-prs -- uvx just-prs-mcp@0.2.0 stdio
+claude mcp add just-prs -- uvx just-prs-mcp@0.4.0 stdio
 ```
 
 For the MCP server plus the bundled trait-interpretation skill, use the
@@ -132,7 +152,19 @@ Add to `.cursor/mcp.json` (project) or your user MCP config
 
 ### Codex
 
-In `~/.codex/config.toml`:
+Install the native plugin from the shared DNA Seq marketplace to get both the
+MCP server and the evidence-aware trait-interpretation skill:
+
+```bash
+codex plugin marketplace add dna-seq/dna-seq-claude-marketplace
+```
+
+In Codex Desktop, open **Plugins**, choose **DNA Seq Genomics**, and install
+**just-prs: Polygenic Risk Scores**. If no Codex CLI is installed, clone the
+marketplace repository and open that checkout in Codex Desktop; its repository
+marketplace is discovered automatically.
+
+For a tools-only configuration, add this to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.just-prs]
@@ -167,7 +199,14 @@ MCP server through `uvx`. The skill guides Claude through model selection,
 quality filtering, percentile interpretation, model agreement, and research-use
 caveats rather than treating the first available score as definitive.
 
-Use it directly from a checkout:
+Install it from the shared marketplace:
+
+```bash
+claude plugin marketplace add dna-seq/dna-seq-claude-marketplace
+claude plugin install just-prs@dna-seq
+```
+
+Or use the working tree directly during development:
 
 ```bash
 claude plugin validate .
@@ -239,7 +278,7 @@ bioinformatics platform can orchestrate the same operations programmatically.
 
 - [See the evidence, not just a score](#see-the-evidence-not-just-a-score)
 - [How it fits into your workflow](#how-it-fits-into-your-workflow)
-- [What can you do with it?](#what-can-you-do-with-it)
+- [What can you ask?](#what-can-you-ask)
 - [Connect Claude, Cursor, or another MCP client](#connect-claude-cursor-or-another-mcp-client)
 - [What is a PRS?](#what-is-a-prs)
 - [What is MCP?](#what-is-mcp)
@@ -291,7 +330,8 @@ Two public WGS datasets from
 
 Typical tool chain: `download_sample_genome` → (auto-normalize) →
 `compute_prs_by_trait` → `percentile` → `absolute_risk` → optional
-`plot_trait_panel`.
+`plot_trait_panel` / `build_prs_prompt`. Download both `anton` and `livia` for
+a two-person comparison.
 
 ## Tools
 
@@ -307,14 +347,16 @@ Typical tool chain: `download_sample_genome` → (auto-normalize) →
 | `list_genomes` | Inventory of downloaded and normalized genomes in the cache |
 | `download_sample_genome` | Fetch a public sample WGS VCF from Zenodo (background task; auto-normalizes by default) |
 | `normalize_vcf` | VCF → genotype Parquet (background task) |
-| `compute_prs` | Score one VCF against one PGS model |
-| `compute_prs_batch` | Score one VCF against many PGS models (background task) |
-| `compute_prs_by_trait` | Score models for a trait; auto-save result (background task) |
+| `vcf_metainfo` | Detect build, WGS/array/gVCF, and inferred ancestry; recommends restoration + superpopulation |
+| `compute_prs` | Score one genome against one PGS model (`reference_restoration="auto"`) |
+| `compute_prs_batch` | Score one genome against many PGS models (background task) |
+| `compute_prs_by_trait` | Score a trait for 1+ genomes (`samples=["Label=path", ...]`); percentiles on by default; auto-saves JSON + HTML |
 | `percentile` | Population percentile (reference panel / theoretical / AUROC fallback) |
 | `absolute_risk` | Absolute disease risk from a PRS z-score + prevalence |
 | `assess_quality` | Quality label + interpretation (pure logic, no I/O) |
-| `compare_genomes` | Cross-genome comparison from saved by-trait results |
-| `plot_trait_panel` | Plotly figure (JSON / optional HTML) from a saved trait report |
+| `compare_genomes` | Cross-genome comparison + optional just-prs LLM prompt |
+| `build_prs_prompt` | Reusable `prs prompt` / Ask-AI text from saved reports (one or many genomes) |
+| `plot_trait_panel` | just-prs trait HTML report; HTTP auto-serves `html_url` at `/reports/<file>` (no extra config); stdio uses `html_path` |
 
 ### Extended (opt-in via `--mode extended`)
 
@@ -340,34 +382,46 @@ Typical tool chain: `download_sample_genome` → (auto-normalize) →
 
 | Prompt | Description |
 |--------|-------------|
-| `compute_prs_for_trait` | Step-by-step: search → normalize → score → interpret |
-| `interpret_prs_for_trait` | End-to-end trait read with quality shortlist and consensus |
-| `interpret_prs_result` | Interpret a single PRS result |
-| `interpret_trait_results` | Interpret combined results across models for one trait |
+| `compute_prs_for_trait` | Step-by-step: search → normalize → score one or more genomes → interpret |
+| `interpret_prs_for_trait` | End-to-end trait read (optional multi-genome compare) |
+| `interpret_prs_result` | Interpret a single PGS result (prefer `build_prs_prompt` when you have a report) |
+| `interpret_trait_results` | Interpret combined results across models / people |
 
-Resource: `resource://prs/panels` — reference panels, genome builds, and active
-cache directory.
+| Resource | Description |
+|----------|-------------|
+| `resource://prs/panels` | Reference panels, genome builds, and the active cache directory |
+| `resource://prs/genomes` | JSON catalog of cached VCFs / Parquets (same as `list_genomes`) |
 
 ## Typical MCP workflow
 
 ```
 1. search_traits("venous thromboembolism")     → trait ID (e.g. EFO_0001645)
 2. download_sample_genome(sample="anton")       → VCF (+ normalized Parquet)
-3. compute_prs_by_trait(trait_id, genotypes_path) → score models, auto-save JSON
-4. percentile(prs_score, pgs_id)                → percentile + z-score
-5. absolute_risk(pgs_id, z_score)               → lifetime probability + risk ratio
-6. assess_quality(...)                          → quality label
-7. plot_trait_panel(result_path)                → optional chart for the client
+3. vcf_metainfo(genotypes_path=...)             → optional: build + ancestry
+4. compute_prs_by_trait(trait_id, samples=["Anton=<parquet>"],
+     superpopulation="auto")                    → TraitPRSReports
+5. absolute_risk / assess_quality               → as needed
+6. build_prs_prompt(result_paths=...)           → reusable LLM write-up
+7. plot_trait_panel(result_paths=...)           → html_url (HTTP) or html_path (stdio)
 ```
 
-For cross-genome comparison, repeat scoring per genome, then:
+Same tools for a two-person (or family) comparison — `samples` and
+`result_paths` are always lists:
 
 ```
-8. compare_genomes(result_paths=[...])          → ranked comparison
+2. download_sample_genome("anton"); download_sample_genome("livia")
+3. compute_prs_by_trait(trait_id,
+     samples=["Anton=<anton parquet>", "Livia=<livia parquet>"],
+     superpopulation="auto")
+4. compare_genomes(result_paths=...)            → 2+ genomes (median, not "best")
+5. build_prs_prompt(result_paths=...)           → comparison-first prompt
+6. plot_trait_panel(result_paths=...)           → overlay HTML (or html_url from step 3)
 ```
 
-`compute_prs_by_trait` returns `result_path`; pass those paths to
-`compare_genomes` or `plot_trait_panel`.
+`compute_prs_by_trait` returns `TraitPRSReports` (`reports`, `result_paths`,
+`sample_labels`, `html_path` / `html_url`). One genome is `n_samples=1`.
+There is no `vcf_path` argument — always `samples`. `interpret` defaults to
+`True`; pass `interpret=False` only for raw scores.
 
 ## Modes
 
@@ -392,7 +446,8 @@ All settings are optional. See [`.env.example`](./.env.example) and
 | `PRS_MCP_DUCKDB_MEMORY_LIMIT` | DuckDB memory for batch scoring (e.g. `8GB`) |
 | `PRS_MCP_HF_TOKEN` | HuggingFace token for `push_catalog_to_hf` (also `HF_TOKEN`) |
 | `PRS_MCP_TRANSPORT` | `stdio` / `http` / `sse` |
-| `PRS_MCP_HOST` / `PRS_MCP_PORT` | Bind address for HTTP/SSE (default `0.0.0.0:3011`) |
+| `PRS_MCP_HOST` / `PRS_MCP_PORT` | Bind address for HTTP/SSE (default `127.0.0.1:3011`) |
+| `PRS_MCP_PUBLIC_BASE_URL` | Optional public origin for trait HTML (`/reports/<file>`). `http`/`sse` fill this from the bind address; set only behind a reverse proxy. |
 | `PRS_MCP_LOG_LEVEL` | Logging level (`info` by default) |
 
 ## Methodology
@@ -484,7 +539,7 @@ src/just_prs_mcp/
   logging_setup.py   stdlib logging → stderr
   tools/
     catalog.py         essentials — PGS Catalog search and lookup
-    compute.py         essentials — normalize, compute, analyze, compare
+    compute.py         essentials — normalize, compute, compare, prompts
     extended.py        extended — batch downloads, HF upload, prevalence, multi-risk
     reference.py       extended — reference-panel / pgen scoring (pgenlib)
 tests/               in-memory client tests (wiring + logic, no network)

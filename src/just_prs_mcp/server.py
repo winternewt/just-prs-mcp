@@ -49,8 +49,10 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "An MCP server for polygenic risk scores, wrapping the just-prs library "
             "and the PGS Catalog. Essentials (catalog search/lookup, VCF "
             "normalization, PRS computation, percentile/absolute-risk/quality "
-            "analysis, batch scoring, by-trait reports, and a sample-genome "
-            "download for users without their own VCF) are always available. "
+            "analysis, batch scoring, by-trait reports for one or more genomes, "
+            "cross-genome comparison, reusable LLM prompts (`build_prs_prompt`), "
+            "and a sample-genome download for users without their own VCF) are "
+            "always available. "
             "Run in 'extended' mode for bulk catalog downloads, HuggingFace upload, "
             "prevalence-prior inspection, multi-method absolute risk, and "
             "reference-panel / pgen scoring (the last needs the optional pgenlib "
@@ -60,7 +62,9 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "The default 'essentials' surface covers the whole common workflow: "
             "catalog search/lookup, VCF normalization, single/batch/by-trait PRS, "
             "percentile / absolute-risk / quality analysis, the curated by-trait "
-            "report, panel plotting, and public sample-genome download. **Switch to "
+            "report (`samples` is always a list of 1+ genomes), `compare_genomes`, "
+            "`build_prs_prompt`, panel plotting, and public sample-genome download. "
+            "**Switch to "
             "extended mode** (`PRS_MCP_MODE=extended` env var, or `--mode extended` "
             "on the CLI) only for these capabilities, which are intentionally gated "
             "out of the default surface:\n"
@@ -92,8 +96,9 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "EUR, SAS) on GRCh38 harmonized scoring files from the PGS Catalog. "
             "Each individual's PRS is computed as the sum of effect_weight * dosage "
             "for matched variants, then percentiles are derived per superpopulation. "
-            "The user's VCF is scored with the same engine and placed on this "
-            "distribution.\n\n"
+            "Each genome's VCF is scored with the same engine and placed on this "
+            "distribution. When several genomes are compared, each person is "
+            "percentiled independently (same panel / ancestry code unless overridden).\n\n"
             "## Quality scoring\n"
             "Each PGS model gets a synthetic quality score (0-100) based on four "
             "tiers: T1a (AUROC/C-index reported, no penalty), T1b (Beta only, 0.95 "
@@ -120,7 +125,19 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "allele) or no-called (present but missing genotype). Low coverage "
             "deflates the score.\n"
             "- When multiple models exist for a trait, look at model agreement "
-            "(consistency of percentiles), not just the single best model.\n"
+            "(consistency of percentiles), not just the single best model. Use "
+            "just-prs `summarize_trait_rows` medians via `compare_genomes`.\n"
+            "- Genomes are always a list: `compute_prs_by_trait(samples=['Anton=...', "
+            "'Livia=...'], interpret=True)` (one path is fine). Then "
+            "`compare_genomes` + `build_prs_prompt` + `plot_trait_panel` on "
+            "`result_paths`. Do not declare a winner until you know whether a high "
+            "percentile is favorable.\n"
+            "- Trait HTML reports: `compute_prs_by_trait` and `plot_trait_panel` "
+            "return `html_url` on Streamable HTTP (same origin, `/reports/<file>`, "
+            "no extra config) or `html_path` on stdio. REQUIRED: if `html_url` is "
+            "set, quote that exact URL as a markdown link and tell the user to "
+            "open it. Do not skip the link. Do not fetch or paste the HTML. If "
+            "only `html_path` is set, tell the user to open that file.\n"
             "- Always cite the PGS ID and link to the PGS Catalog page "
             "(https://www.pgscatalog.org/score/{pgs_id}/) so the user can verify.\n"
             "- Target audience is citizen scientists — prioritize clarity and honesty "
@@ -220,12 +237,19 @@ _MODE_OPT = typer.Option(None, "--mode", help="essentials | extended")
 
 
 def _run(transport: str, mode: str | None, host: str | None, port: int | None) -> None:
+    from just_prs_mcp.tools.compute import public_base_url_from_bind
+
     settings = Settings()
-    server = build_server(mode=mode, settings=settings)  # type: ignore[arg-type]
     kwargs: dict = {"transport": transport}
     if transport != "stdio":
-        kwargs["host"] = host or settings.host
-        kwargs["port"] = port or settings.port
+        bind_host = host or settings.host
+        bind_port = port or settings.port
+        kwargs["host"] = bind_host
+        kwargs["port"] = bind_port
+        if not settings.public_base_url:
+            settings.public_base_url = public_base_url_from_bind(bind_host, bind_port)
+        log.info("Trait HTML reports: %s/reports/<file>", settings.public_base_url)
+    server = build_server(mode=mode, settings=settings)  # type: ignore[arg-type]
     run_with_graceful_shutdown(server, **kwargs)
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "just-prs-mcp"
-version = "0.3.1"
+version = "0.4.0"
 description = "An MCP server wrapping just-prs — PGS Catalog search and polygenic risk score computation"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -19,14 +19,14 @@ dependencies = [
     # `tasks` extra enables real MCP background tasks (@mcp.tool(task=True)).
     # Default backend is in-memory (memory://) — zero config, no Redis needed.
     # Set FASTMCP_DOCKET_URL=redis://... only for distributed/persistent tasks.
-    "fastmcp[tasks]>=3.4.2",
-    "pydantic>=2",
-    "pydantic-settings>=2",
-    "typer>=0.16",
-    "anyio>=4",
-    "just-prs==0.7.6",
+    "fastmcp[tasks]>=3.4.7",
+    "pydantic>=2.13.4",
+    "pydantic-settings>=2.15.0",
+    "typer>=0.27.1",
+    "anyio>=4.14.2",
+    "just-prs>=0.9.0",
     # Required for Smithery GitHub-connect deploy (`runtime: python` + [tool.smithery]).
-    "smithery>=0.4.2",
+    "smithery>=0.4.4",
 ]
 
 [project.optional-dependencies]
@@ -55,14 +55,14 @@ log_level = "warning"
 
 [dependency-groups]
 dev = [
-    "pytest>=8",
-    "pytest-asyncio>=0.24",
-    "ruff>=0.6",
-    "pyright>=1.1.380",
-    "agno>=2.6.11",
-    "openai>=2.41.0",
-    "google-genai>=2.8.0,<2.9.0",
-    "httpx>=0.27",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "ruff>=0.16.3",
+    "pyright>=1.1.411",
+    "agno>=2.9.0",
+    "openai>=3.1.0",
+    "google-genai>=2.18.1",
+    "httpx>=0.28.1",
 ]
 
 [tool.pytest.ini_options]

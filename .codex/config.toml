@@ -1,0 +1,11 @@
+[mcp_servers.just-prs]
+command = "uvx"
+args = [
+    "--from",
+    "just-prs-mcp>=0.4",
+    "just-prs-mcp",
+    "stdio",
+]
+
+[mcp_servers.just-prs.env]
+PRS_MCP_MODE = "essentials"

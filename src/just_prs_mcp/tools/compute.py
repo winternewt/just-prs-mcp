@@ -1,8 +1,9 @@
 """ESSENTIALS — PRS computation and analysis tools.
 
-The core workflow: normalize a VCF to Parquet (a long-running background task),
-compute a polygenic score against it, then interpret the result (percentile,
-absolute risk, quality). Computation tools take **local file paths** on the
+The core workflow: normalize each VCF to Parquet, score one genome (or several
+via ``compute_prs_by_trait(..., samples=...)``), then interpret — percentile,
+absolute risk, quality, and (for 2+ genomes) ``compare_genomes`` /
+``build_prs_prompt``. Computation tools take **local file paths** on the
 server's filesystem (VCF / normalized Parquet); the analysis tools
 (``percentile``, ``absolute_risk``, ``assess_quality``) need no files.
 
@@ -13,6 +14,8 @@ for malformed input); everything else returns a typed model.
 from __future__ import annotations
 
 from pathlib import Path
+from textwrap import dedent
+from typing import Any
 
 from anyio.to_thread import run_sync
 from fastmcp import Context, FastMCP
@@ -30,11 +33,13 @@ from just_prs_mcp.models import (
     NormalizeResult,
     OpResult,
     PercentileResult,
+    PRSPrompt,
     PRSResult,
     QualityAssessment,
     TraitComparison,
     TraitPanelPlot,
     TraitPRSReport,
+    TraitPRSReports,
     TraitScoreRow,
     VcfMetaInfo,
 )
@@ -52,6 +57,22 @@ _LOCAL_WRITE = {
     "destructiveHint": False,
     "idempotentHint": True,
 }
+
+# Shown in tool descriptions so hosts/LLMs cannot "forget" the HTML report.
+_HTML_REPORT_DELIVERY = (
+    "REQUIRED: if the result includes html_url, your reply MUST quote that exact "
+    "URL as a markdown link (for example [Trait HTML report](<html_url>)) and "
+    "tell the user to open it in a browser. Do not skip the link. Do not say "
+    "the report was saved without giving the URL. Do not fetch or paste the "
+    "HTML. If html_url is absent and html_path is set (stdio), tell the user to "
+    "open that file."
+)
+
+
+def _tool_description(lead: str, body: str) -> str:
+    """Lead + hard html_url rule + the rest of the tool description."""
+    return f"{lead.strip()}\n\n{_HTML_REPORT_DELIVERY}\n\n{dedent(body).strip()}"
+
 
 # Public sample genomes open-sourced by the just-dna-lite authors (see that
 # project's README). For users who want to try PRS but have no VCF of their own.
@@ -75,6 +96,10 @@ _SAMPLE_GENOMES: dict[str, dict[str, str]] = {
 }
 
 _VCF_SUFFIXES = (".vcf", ".vcf.gz", ".vcf.bgz")
+_PROMPT_KINDS = ("score", "trait_summary", "trait_results")
+_PROMPT_ASSISTANTS = ("claude", "chatgpt", "perplexity", "grok", "other")
+_MODEL_SCOPES = ("usable", "all", "high_quality", "high_moderate")
+_SUPERPOPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
 
 
 def _require_file(path: str, kind: str) -> Path:
@@ -657,134 +682,156 @@ def _apply_curation(
     return kept, n_filtered, summary
 
 
-# Quality tier -> Plotly marker base shape, mirroring prs-ui's bell-curve renderer
-# (prs-ui/prs_ui/mixin.py _quality_marker_shape). Reimplemented here (not imported)
-# since prs-ui is a separate Reflex app.
-_QUALITY_SHAPE_MAP = {
-    "high": "star",
-    "normal": "pentagon",
-    "moderate": "square",
-    "low": "triangle-up",
-}
-_BELL_GREEN = "#2e7d32"  # reliable, in average range
-_BELL_GREY = "#9e9e9e"  # extreme or low coverage
-_BELL_RED = "#c62828"  # outlier
+def results_dir(settings: Settings) -> Path:
+    """Directory where by-trait JSON + HTML reports are written."""
+    path = Path(client.resolved_cache_dir(settings)) / "results"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
-def _bell_marker(row: TraitScoreRow) -> tuple[str, str]:
-    """Plotly (symbol, hex_color) for a model marker — mirrors prs-ui _bell_curve_marker.
-
-    Outlier (≤2.5 / ≥97.5 pct) → open + red; reliable & in the 25–75 average range →
-    filled + green; everything else (extreme or unreliable/low-coverage) → dot + grey.
-    """
-    base = _QUALITY_SHAPE_MAP.get((row.quality_label or "").strip().lower(), "circle")
-    pct = row.percentile
-    if pct is not None and (pct <= 2.5 or pct >= 97.5):
-        return f"{base}-open", _BELL_RED
-    if row.percentile_reliable and pct is not None and 25.0 <= pct <= 75.0:
-        return base, _BELL_GREEN
-    return f"{base}-dot", _BELL_GREY
+def safe_results_html(settings: Settings, filename: str) -> Path | None:
+    """Resolve ``filename`` inside the results dir, or None if it is unsafe/missing."""
+    if not filename or "/" in filename or "\\" in filename or filename.startswith("."):
+        return None
+    if not filename.endswith(".html"):
+        return None
+    root = results_dir(settings).resolve()
+    path = (root / filename).resolve()
+    if path.parent != root or not path.is_file():
+        return None
+    return path
 
 
-def _trait_panel_figure(report: TraitPRSReport) -> tuple[dict, int]:
-    """Build a Plotly figure dict for a trait report; return (figure, n_markers).
+def report_html_url(settings: Settings, html_path: str | Path) -> str | None:
+    """HTTP URL for a results-dir HTML file, or None on stdio / unknown location."""
+    base = (settings.public_base_url or "").rstrip("/")
+    if not base:
+        return None
+    path = Path(html_path).expanduser().resolve()
+    root = results_dir(settings).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return None
+    if path.suffix.lower() != ".html":
+        return None
+    return f"{base}/reports/{path.name}"
 
-    A standard-normal reference curve with one marker per scored model placed at its
-    percentile (x) on the curve (y = normal pdf at that percentile's z). No plotting
-    library needed — only stdlib ``statistics.NormalDist``.
-    """
-    from statistics import NormalDist
 
-    nd = NormalDist()
-    # Reference bell curve sampled on the percentile axis (0–100).
-    curve_x = [i * 100 / 200 for i in range(201)]
-    curve_x = [min(99.9, max(0.1, x)) for x in curve_x]
-    curve_y = [nd.pdf(nd.inv_cdf(x / 100.0)) for x in curve_x]
+def public_base_url_from_bind(host: str, port: int) -> str:
+    """Turn a bind address into a browser-openable origin."""
+    display = "127.0.0.1" if host in {"0.0.0.0", "::", "[::]"} else host
+    return f"http://{display}:{port}"
 
-    xs: list[float] = []
-    ys: list[float] = []
-    symbols: list[str] = []
-    colors: list[str] = []
-    texts: list[str] = []
-    hovers: list[str] = []
-    for row in report.rows:
-        if row.status != "scored" or row.percentile is None:
-            continue
-        p = min(99.9, max(0.1, row.percentile))
-        symbol, color = _bell_marker(row)
-        xs.append(row.percentile)
-        ys.append(nd.pdf(nd.inv_cdf(p / 100.0)))
-        symbols.append(symbol)
-        colors.append(color)
-        texts.append(row.pgs_id)
-        cov = "" if row.weight_mass_coverage is None else f", C_wt={row.weight_mass_coverage:.0%}"
-        auroc = "" if row.auroc_estimate is None else f", AUROC={row.auroc_estimate:.2f}"
-        hovers.append(
-            f"{row.pgs_id}: {row.percentile:.0f}th pct"
-            f"{cov}{auroc} ({row.quality_label or 'quality n/a'})"
-        )
 
-    figure = {
-        "data": [
-            {
-                "type": "scatter",
-                "mode": "lines",
-                "x": curve_x,
-                "y": curve_y,
-                "line": {"color": "#cccccc", "width": 1},
-                "name": "reference distribution",
-                "hoverinfo": "skip",
-            },
-            {
-                "type": "scatter",
-                "mode": "markers+text",
-                "x": xs,
-                "y": ys,
-                "marker": {"symbol": symbols, "color": colors, "size": 13, "line": {"width": 1}},
-                "text": texts,
-                "textposition": "top center",
-                "textfont": {"size": 9},
-                "hovertext": hovers,
-                "hoverinfo": "text",
-                "name": "models",
-            },
-        ],
-        "layout": {
-            "title": {"text": f"PRS panel — {report.label} ({report.trait_id})"},
-            "xaxis": {"title": {"text": "Population percentile"}, "range": [0, 100]},
-            "yaxis": {"title": {"text": "relative density"}, "showticklabels": False},
-            "showlegend": False,
-            "template": "plotly_white",
-            "annotations": [
-                {
-                    "text": "shape = quality tier · green=reliable/average · "
-                    "grey=extreme/low-coverage · red=outlier",
-                    "xref": "paper",
-                    "yref": "paper",
-                    "x": 0,
-                    "y": 1.08,
-                    "showarrow": False,
-                    "font": {"size": 10, "color": "#666"},
-                }
-            ],
-        },
+def _safe_report_stem(*parts: str) -> str:
+    raw = "_".join(part.strip() for part in parts if part.strip()) or "trait_report"
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in raw)
+    return cleaned[:160] or "trait_report"
+
+
+def _placeholder_distributions(pgs_ids: list[str], trait: str, ancestry: str) -> Any:
+    """Minimal N(0,1) rows so ``plot_trait_scores`` can run without a percentiles cache."""
+    import polars as pl
+
+    return pl.DataFrame(
+        {
+            "pgs_id": pgs_ids,
+            "superpopulation": [ancestry] * len(pgs_ids),
+            "mean": [0.0] * len(pgs_ids),
+            "std": [1.0] * len(pgs_ids),
+            "trait_reported": [trait] * len(pgs_ids),
+        }
+    )
+
+
+def _local_reference_distributions(settings: Settings, panel: str, pgs_ids: list[str]) -> Any:
+    """Read cached reference distributions only — never pull from HuggingFace."""
+    import polars as pl
+    from just_prs.hf import distributions_filename
+    from just_prs.scoring import parquet_cache_is_readable
+
+    path = client.resolved_cache_dir(settings) / "percentiles" / distributions_filename(panel)
+    if not parquet_cache_is_readable(path):
+        return None
+    df = pl.scan_parquet(path).filter(pl.col("pgs_id").is_in(pgs_ids)).collect()
+    return df if df.height else None
+
+
+def _write_trait_html(
+    reports: list[TraitPRSReport],
+    output_path: Path,
+    *,
+    settings: Settings,
+    ancestry: str = "EUR",
+    model_scope: str = "usable",
+    panel: str = "1000g",
+) -> Path:
+    """Write the just-prs trait HTML report (``prs plot trait -o *.html``)."""
+    import polars as pl
+    from just_prs.viz import plot_trait_scores, save_trait_report
+
+    if not reports:
+        raise ToolError("Need at least one trait report to write HTML.")
+    sample_names = [report.genome_label or f"sample_{i + 1}" for i, report in enumerate(reports)]
+    multi = {
+        name: _score_row_dicts(report) for name, report in zip(sample_names, reports, strict=True)
     }
-    return figure, len(xs)
+    user_results = next(iter(multi.values()), [])
+    pgs_ids = list(dict.fromkeys(row["pgs_id"] for rows in multi.values() for row in rows))
+    if not pgs_ids:
+        raise ToolError("No scored models to write a trait HTML report.")
 
+    trait = reports[0].label
+    cached = _local_reference_distributions(settings, panel, pgs_ids)
+    if cached is None:
+        dists = _placeholder_distributions(pgs_ids, trait, ancestry)
+        ancestries = None
+        default_visible = None
+    else:
+        have = set(cached["pgs_id"].unique().to_list())
+        missing = [pgs_id for pgs_id in pgs_ids if pgs_id not in have]
+        dists = cached
+        if missing:
+            dists = pl.concat(
+                [cached, _placeholder_distributions(missing, trait, ancestry)],
+                how="diagonal_relaxed",
+            )
+        pops = set(dists["superpopulation"].unique().to_list())
+        ancestries = [pop for pop in _SUPERPOPS if pop in pops]
+        default_visible = [ancestry] if ancestry in ancestries else ancestries[:1]
+        if len(ancestries) < 2:
+            ancestries = None
+            default_visible = None
 
-def _trait_panel_html(figure: dict, title: str) -> str:
-    """Wrap a Plotly figure dict in a minimal self-contained HTML page (CDN plotly.js)."""
-    import json
-
-    fig_json = json.dumps(figure)
-    return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        f"<title>{title}</title>"
-        "<script src='https://cdn.plot.ly/plotly-2.35.2.min.js'></script></head>"
-        "<body><div id='chart' style='width:100%;height:100vh'></div>"
-        f"<script>const fig={fig_json};"
-        "Plotly.newPlot('chart',fig.data,fig.layout,{responsive:true});</script>"
-        "</body></html>"
+    chart = plot_trait_scores(
+        trait=trait,
+        distributions_df=dists,
+        user_results=user_results,
+        ancestry=ancestry,
+        ancestries=ancestries,
+        default_visible_ancestries=default_visible,
+        multi_user_results=multi if len(multi) > 1 else None,
+        sample_name=sample_names[0] if len(sample_names) == 1 else None,
+        pgs_ids=pgs_ids,
+        show_table=False,
+    )
+    sample_files = {
+        name: {"file": report.result_path or "", "build": report.genome_build}
+        for name, report in zip(sample_names, reports, strict=True)
+    }
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    return save_trait_report(
+        chart,
+        output_path,
+        trait,
+        user_results,
+        ancestry=ancestry,
+        sample_name=sample_names[0] if len(sample_names) == 1 else None,
+        multi_user_results=multi if len(multi) > 1 else None,
+        model_scope=model_scope,
+        sample_files=sample_files if len(sample_files) > 1 else None,
     )
 
 
@@ -815,8 +862,423 @@ def _quality_assessment(
     )
 
 
+def _parse_sample_token(token: str) -> tuple[str, Path]:
+    """Parse ``Label=path`` or a bare path into ``(label, path)``."""
+    raw = token.strip()
+    if not raw:
+        raise ToolError("Empty sample spec. Use Label=path or a filesystem path.")
+    if "=" in raw:
+        label, path_text = raw.split("=", 1)
+        label = label.strip()
+        path_text = path_text.strip()
+        if not label or not path_text:
+            raise ToolError(f"Invalid sample spec '{token}'. Use Label=path.")
+    else:
+        path_text = raw
+        label = Path(path_text).name.split(".")[0]
+    return label, Path(path_text).expanduser()
+
+
+def _resolve_genome_samples(samples: list[str]) -> list[tuple[str, str | None, str | None]]:
+    """Resolve ``samples`` (``Label=path`` or a bare path) into genome specs.
+
+    Each item is ``(label, vcf_path, genotypes_path)``. ``.parquet`` is a
+    normalized genotype source; anything else is a VCF. One genome is just a
+    one-element list.
+    """
+    if not samples:
+        raise ToolError("samples must list at least one genome (Label=path or a filesystem path).")
+    resolved: list[tuple[str, str | None, str | None]] = []
+    for token in samples:
+        label, path = _parse_sample_token(token)
+        if not path.exists():
+            raise ToolError(f"Sample file not found: {path}")
+        if path.suffix == ".parquet":
+            resolved.append((label, None, str(path)))
+        else:
+            resolved.append((label, str(path), None))
+    return resolved
+
+
+def _score_row_dicts(report: TraitPRSReport) -> list[dict]:
+    """Convert scored trait rows into the dicts just-prs prompt/summary helpers expect."""
+    rows: list[dict] = []
+    for row in report.rows:
+        if row.status != "scored":
+            continue
+        rows.append(
+            {
+                "pgs_id": row.pgs_id,
+                "score": row.score,
+                "percentile": row.percentile,
+                "match_rate": row.match_rate,
+                "weight_mass_coverage": row.weight_mass_coverage,
+                "quality_label": row.quality_label,
+                "auroc": row.auroc_estimate,
+                "variants_matched": row.variants_matched,
+                "variants_total": row.variants_total,
+                "variants_number": row.variants_number,
+                "effect_size": row.effect_size,
+                "reliable": True if row.percentile_reliable is None else row.percentile_reliable,
+                "trait": report.label,
+                "trait_reported": report.label,
+                "trait_efo_id": report.trait_id,
+                "genome_file": report.genome_label,
+            }
+        )
+    return rows
+
+
+def _load_trait_reports(
+    result_paths: list[str],
+    genome_labels: list[str] | None = None,
+) -> list[TraitPRSReport]:
+    reports: list[TraitPRSReport] = []
+    for i, raw in enumerate(result_paths):
+        fp = _require_file(raw, "Result file")
+        try:
+            report = TraitPRSReport.model_validate_json(fp.read_text())
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"Could not parse a trait report from {raw}: {exc}") from exc
+        if genome_labels and i < len(genome_labels):
+            report.genome_label = genome_labels[i]
+        elif not report.genome_label:
+            report.genome_label = fp.stem.split("_")[0]
+        reports.append(report)
+    return reports
+
+
+def _build_prs_prompt(
+    reports: list[TraitPRSReport],
+    *,
+    kind: str = "trait_results",
+    ancestry: str = "EUR",
+    assistant: str = "other",
+    limit: int | None = None,
+    model_scope: str = "usable",
+    include_url: bool = False,
+    pgs_id: str | None = None,
+) -> PRSPrompt:
+    """Wrap just-prs ``build_prs_ai_prompt`` for one or many saved trait reports."""
+    from just_prs.viz import (
+        AI_ASSISTANTS_BY_KEY,
+        ai_prefill_url,
+        assistant_char_limit,
+        build_prs_ai_prompt,
+    )
+
+    if kind not in _PROMPT_KINDS:
+        raise ToolError(f"kind must be one of: {', '.join(_PROMPT_KINDS)}")
+    assistant_key = assistant.lower().strip()
+    if assistant_key not in AI_ASSISTANTS_BY_KEY:
+        raise ToolError(f"assistant must be one of: {', '.join(_PROMPT_ASSISTANTS)}")
+    if model_scope not in _MODEL_SCOPES:
+        raise ToolError(f"model_scope must be one of: {', '.join(_MODEL_SCOPES)}")
+    if not reports:
+        raise ToolError("build_prs_prompt needs at least one trait report.")
+
+    sample_names = [r.genome_label or f"sample_{i + 1}" for i, r in enumerate(reports)]
+    multi = {
+        name: _score_row_dicts(report) for name, report in zip(sample_names, reports, strict=True)
+    }
+    user_results = next(iter(multi.values()), [])
+    trait = reports[0].label
+    char_limit = assistant_char_limit(assistant_key, limit)
+    sample_files = {
+        name: {"file": report.result_path or "", "build": report.genome_build}
+        for name, report in zip(sample_names, reports, strict=True)
+    }
+
+    if kind == "score":
+        source_rows = user_results
+        if pgs_id:
+            source_rows = [row for row in user_results if row.get("pgs_id") == pgs_id]
+        if not source_rows:
+            target = f" for {pgs_id}" if pgs_id else ""
+            raise ToolError(f"No scored row to build a single-score prompt{target}.")
+        prompt = build_prs_ai_prompt(
+            "score",
+            row=source_rows[0],
+            ancestry=ancestry,
+            limit=char_limit,
+            sample_name=sample_names[0],
+        )
+    elif kind == "trait_summary":
+        from just_prs.trait_summary import summarize_trait_rows
+
+        stats = summarize_trait_rows(
+            user_results,
+            model_scope=model_scope,
+            selected_ancestry=ancestry,
+            percentile_source="native",
+        )
+        best = stats.best_row or {}
+        prompt = build_prs_ai_prompt(
+            "trait_summary",
+            row={
+                "trait": trait,
+                "trait_efo_id": reports[0].trait_id,
+                "pgs_ids": ", ".join(row["pgs_id"] for row in user_results),
+                "n_models": stats.n_total,
+                "usable_models": stats.n_usable,
+                "n_scoped": stats.n_scoped,
+                "scope_label": stats.scope_label,
+                "model_scope": model_scope,
+                "best_pgs_id": best.get("pgs_id"),
+                "best_model_pctl": stats.best_model_pctl,
+                "best_quality": best.get("quality_label"),
+                "typical_percentile": stats.median_pct,
+                "percentile_range": (
+                    f"{stats.min_pct:.1f}-{stats.max_pct:.1f}"
+                    if stats.min_pct is not None and stats.max_pct is not None
+                    else "N/A"
+                ),
+                "percentile_std": stats.std_pct,
+                "consistency": stats.consistency,
+                "overall_signal": stats.overall_signal,
+                "reliability": stats.reliability,
+                "high_confidence_models": stats.n_high_quality,
+                "high_confidence_median": stats.high_quality_median,
+                "outlier_ids": ", ".join(stats.outliers),
+                "best_absolute_risk": stats.absolute_risk,
+                "risk_vs_average": stats.risk_vs_average,
+                "population_average": stats.population_average,
+                "risk_agreement": stats.risk_agreement,
+                "heritability": stats.heritability_text,
+                "heritability_detail": stats.heritability_detail,
+                "genome_file": sample_names[0],
+            },
+            ancestry=ancestry,
+            limit=char_limit,
+            sample_name=sample_names[0],
+            model_scope=model_scope,
+        )
+    else:
+        prompt = build_prs_ai_prompt(
+            "trait_results",
+            user_results=user_results,
+            trait=trait,
+            ancestry=ancestry,
+            limit=char_limit,
+            sample_name=", ".join(sample_names),
+            model_scope=model_scope,
+            multi_user_results=multi if len(multi) > 1 else None,
+            sample_files=sample_files if len(multi) > 1 else None,
+        )
+    if not prompt:
+        raise ToolError("Could not build a prompt (no scored models with percentiles).")
+
+    url = None
+    if include_url:
+        if not AI_ASSISTANTS_BY_KEY[assistant_key].get("url"):
+            raise ToolError(
+                "include_url needs an assistant with a prefill link "
+                "(claude, chatgpt, perplexity, grok). 'other' is paste-only."
+            )
+        url = ai_prefill_url(assistant_key, prompt)
+
+    who = ", ".join(sample_names)
+    summary = (
+        f"{kind} prompt for {trait} covering {len(sample_names)} genome(s) ({who}); "
+        f"{len(prompt)} chars, assistant={assistant_key}, scope={model_scope}."
+    )
+    return PRSPrompt(
+        kind=kind,
+        trait=trait,
+        n_samples=len(sample_names),
+        sample_names=sample_names,
+        model_scope=model_scope,
+        assistant=assistant_key,
+        char_limit=char_limit,
+        prompt_chars=len(prompt),
+        prompt=prompt,
+        url=url,
+        summary=summary,
+    )
+
+
+def _compare_trait_reports(
+    reports: list[TraitPRSReport],
+    *,
+    model_scope: str = "usable",
+    include_prompt: bool = True,
+    assistant: str = "other",
+    ancestry: str = "EUR",
+) -> GenomeComparison:
+    """Rank genomes per trait using just-prs ``summarize_trait_rows``."""
+    from collections import defaultdict
+
+    from just_prs.trait_summary import summarize_trait_rows
+
+    if model_scope not in _MODEL_SCOPES:
+        raise ToolError(f"model_scope must be one of: {', '.join(_MODEL_SCOPES)}")
+    if len(reports) < 2:
+        raise ToolError("compare_genomes requires at least 2 result paths.")
+
+    by_trait: dict[str, list[TraitPRSReport]] = defaultdict(list)
+    for report in reports:
+        by_trait[report.trait_id].append(report)
+
+    trait_comparisons: list[TraitComparison] = []
+    for trait_id, trait_reports in by_trait.items():
+        if len(trait_reports) < 2:
+            continue
+        label = trait_reports[0].label
+        rankings: list[GenomeRanking] = []
+        for tr in trait_reports:
+            stats = summarize_trait_rows(
+                _score_row_dicts(tr),
+                model_scope=model_scope,
+                selected_ancestry=ancestry,
+                percentile_source="native",
+            )
+            reliable_rows = [
+                row
+                for row in tr.rows
+                if row.status == "scored" and row.percentile is not None and row.percentile_reliable
+            ]
+            best_row = (
+                max(reliable_rows, key=lambda r: r.match_rate or 0) if reliable_rows else None
+            )
+            rankings.append(
+                GenomeRanking(
+                    genome_label=tr.genome_label or "unknown",
+                    best_pgs_id=(
+                        str(stats.best_row["pgs_id"])
+                        if stats.best_row and stats.best_row.get("pgs_id")
+                        else (best_row.pgs_id if best_row else None)
+                    ),
+                    percentile=(
+                        stats.best_model_pctl
+                        if stats.best_model_pctl is not None
+                        else (best_row.percentile if best_row else None)
+                    ),
+                    median_percentile=stats.median_pct,
+                    scope_label=stats.scope_label,
+                    n_models_scored=tr.n_scored,
+                    n_reliable=tr.n_reliable,
+                    rank=0,
+                )
+            )
+
+        rankings.sort(
+            key=lambda g: (
+                g.median_percentile if g.median_percentile is not None else -1,
+                g.percentile if g.percentile is not None else -1,
+            ),
+            reverse=True,
+        )
+        for idx, genome in enumerate(rankings):
+            genome.rank = idx + 1
+
+        medians = [g.median_percentile for g in rankings if g.median_percentile is not None]
+        if len(medians) < 2:
+            medians = [g.percentile for g in rankings if g.percentile is not None]
+        spread = max(medians) - min(medians) if len(medians) >= 2 else None
+
+        consistency = "consistent"
+        if len(rankings) >= 2 and all(g.percentile is not None for g in rankings):
+            top_label = rankings[0].genome_label
+            for tr in trait_reports:
+                if tr.genome_label != top_label:
+                    continue
+                alt_reliable = [
+                    row
+                    for row in tr.rows
+                    if row.status == "scored"
+                    and row.percentile is not None
+                    and row.percentile_reliable
+                    and row.pgs_id != rankings[0].best_pgs_id
+                ]
+                second_genome = [g for g in rankings if g.genome_label != top_label]
+                if alt_reliable and second_genome:
+                    for alt_row in alt_reliable:
+                        for sg_report in trait_reports:
+                            if sg_report.genome_label != second_genome[0].genome_label:
+                                continue
+                            sg_row = next(
+                                (
+                                    r
+                                    for r in sg_report.rows
+                                    if r.pgs_id == alt_row.pgs_id
+                                    and r.status == "scored"
+                                    and r.percentile is not None
+                                ),
+                                None,
+                            )
+                            if (
+                                sg_row
+                                and sg_row.percentile is not None
+                                and alt_row.percentile is not None
+                                and sg_row.percentile > alt_row.percentile
+                            ):
+                                consistency = "mixed"
+                                break
+
+        trait_comparisons.append(
+            TraitComparison(
+                trait_id=trait_id,
+                label=label,
+                rankings=rankings,
+                percentile_spread=spread,
+                model_consistency=consistency,
+            )
+        )
+
+    divergent = sorted(
+        [tc for tc in trait_comparisons if tc.percentile_spread is not None],
+        key=lambda tc: tc.percentile_spread or 0,
+        reverse=True,
+    )
+    all_labels = list(dict.fromkeys(r.genome_label or "unknown" for r in reports))
+    summary_parts = [
+        f"Compared {len(all_labels)} genomes across {len(trait_comparisons)} trait(s) "
+        f"(scope={model_scope})."
+    ]
+    if divergent:
+        summary_parts.append(
+            f"Most divergent: {divergent[0].label} "
+            f"(spread {divergent[0].percentile_spread:.1f} percentile points)."
+        )
+
+    prompt = None
+    if include_prompt:
+        same_trait = {r.trait_id for r in reports}
+        if len(same_trait) == 1:
+            built = _build_prs_prompt(
+                reports,
+                kind="trait_results",
+                ancestry=ancestry,
+                assistant=assistant,
+                model_scope=model_scope,
+            )
+            prompt = built.prompt
+            summary_parts.append("Interpretation prompt attached.")
+
+    return GenomeComparison(
+        genome_labels=all_labels,
+        n_traits=len(trait_comparisons),
+        traits=trait_comparisons,
+        most_divergent_traits=[tc.label for tc in divergent],
+        model_scope=model_scope,
+        prompt=prompt,
+        summary=" ".join(summary_parts),
+    )
+
+
 def register_compute(mcp: FastMCP, settings: Settings) -> None:
     """Register the always-on compute + analysis tools, a resource, and a prompt."""
+
+    @mcp.custom_route("/reports/{filename}", methods=["GET"], name="trait_report")
+    async def serve_trait_report(request: Any) -> Any:
+        """Serve a just-prs HTML report written under the results cache."""
+        from starlette.responses import FileResponse, PlainTextResponse
+
+        filename = request.path_params.get("filename", "")
+        path = safe_results_html(settings, filename)
+        if path is None:
+            return PlainTextResponse("Report not found.", status_code=404)
+        return FileResponse(path, media_type="text/html; charset=utf-8")
 
     @mcp.tool(
         task=True,
@@ -838,8 +1300,10 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         Strips the chr prefix, renames id→rsid, computes genotype from GT, applies
         optional quality filters (FILTER allow-list, min DP, min QUAL), and writes
         zstd-compressed Parquet. The output is a drop-in genotype source for
-        ``compute_prs`` / ``compute_prs_batch`` (pass it as ``genotypes_path``),
-        so a VCF is normalized once and reused across many scores.
+        ``compute_prs`` / ``compute_prs_batch`` (``genotypes_path``) and for
+        ``compute_prs_by_trait`` (a ``samples`` entry ending in ``.parquet``), so
+        each VCF is normalized once and reused. Normalize every genome you plan
+        to compare; scoring still happens per genome.
 
         Idempotent: if the target Parquet already exists it is reused and the
         (slow) normalization is skipped — ``reused_cache=True`` flags the hit.
@@ -919,7 +1383,8 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         """Download a public sample WGS VCF from Zenodo to try PRS without your own data.
 
         Two whole-genome sequencing (WGS) datasets open-sourced by the
-        just-dna-lite project are pre-configured:
+        just-dna-lite project are pre-configured — download both when you want a
+        multi-person comparison:
 
         - ``sample="anton"`` — Anton Kulaga's genome (~482 MB, CC0 public domain,
           Zenodo record 18370498, file: antonkulaga.vcf).
@@ -931,7 +1396,8 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         record has several.
 
         The downloaded VCF lands under ``<cache_dir>/samples/`` (or ``output_dir``)
-        and is a drop-in path for ``normalize_vcf`` / ``compute_prs``.
+        and is a drop-in path for ``normalize_vcf`` / ``compute_prs`` /
+        ``compute_prs_by_trait`` (including ``samples=["Anton=<path>", ...]``).
 
         ``auto_normalize`` defaults to ``True``: the download is normalized to a
         reusable Parquet in the same call, so ``data`` carries both ``path`` (the
@@ -1085,10 +1551,11 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         the pre-configured sample genomes that can be downloaded via
         ``download_sample_genome`` (even if not yet downloaded).
 
-        Use this to discover:
+        Use this to discover genomes you can score or **compare** (Anton + Livia
+        are the built-in pair):
         - Which genomes have already been downloaded (ready for normalize_vcf).
         - Which genomes have already been normalized (ready for compute_prs
-          as ``genotypes_path``).
+          / ``compute_prs_by_trait`` as a ``samples`` entry).
         - Which pre-configured samples are available for download.
 
         No network access required — reads the local filesystem only.
@@ -1238,13 +1705,12 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         genotype_input_mode: str = "auto",
         infer_ancestry: bool = False,
     ) -> PRSResult:
-        """Compute a polygenic risk score for one VCF against one PGS score.
+        """Compute a polygenic risk score for one genome against one PGS model.
 
-        Downloads the harmonized scoring file (cached) and scores the genotypes.
-        Pass ``genotypes_path`` to reuse a normalized Parquet from ``normalize_vcf``
-        (avoids re-reading the VCF); otherwise the VCF is read directly. Returns
-        the score, match rate, variant counts, weight-mass coverage (C_wt), trait,
-        and (when data permits) a theoretical percentile.
+        Scores a single VCF (or a reused ``genotypes_path`` Parquet from
+        ``normalize_vcf``) against one PGS ID. For a trait panel — one genome or
+        several — use ``compute_prs_by_trait(samples=[...])``, then
+        ``compare_genomes`` / ``build_prs_prompt`` / ``plot_trait_panel``.
 
         **Reference restoration (F15/F22).** ``reference_restoration`` fills a scoring
         variant's missing reference allele from the precomputed reference-allele
@@ -1266,10 +1732,8 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         result in the same call. The result also carries ``detected_genome_build`` /
         ``build_mismatch`` from the VCF (F4).
 
-        **Recommended follow-up:** after computing the score, call ``percentile``
-        to place it on the population distribution, then call ``absolute_risk``
-        with the z_score from the percentile result to get the concrete disease
-        probability and risk ratio (for disease traits with prevalence data).
+        **Recommended follow-up:** ``percentile`` then ``absolute_risk`` (disease
+        traits), or ``build_prs_prompt(kind='score')`` for a reusable LLM write-up.
         """
         b = client.build(settings, genome_build)
         cat = client.make_catalog(settings)
@@ -1311,11 +1775,13 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         reference_restoration: str = "auto",
         genotype_input_mode: str = "auto",
     ) -> list[PRSResult]:
-        """Compute PRS for one VCF against many PGS scores (background task).
+        """Compute PRS for one genome against many PGS models (background task).
 
         Memory-safe DuckDB engine with spill-to-disk; reuses the parsed VCF and
-        scoring caches across scores. Returns one result per PGS ID. Set
-        ``attach_performance=True`` to embed each score's best published
+        scoring caches across scores. This is still **one genome × many PGS IDs**.
+        For a trait panel across people, use ``compute_prs_by_trait(samples=[...])``
+        then ``compare_genomes`` / ``build_prs_prompt``.
+        Set ``attach_performance=True`` to embed each score's best published
         performance on its result in the same pass.
 
         ``reference_restoration`` (default ``"auto"``) recovers absent-hom-ref
@@ -1350,17 +1816,44 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.tool(
         task=True,
-        annotations=ToolAnnotations(title="Compute PRS by trait", **_LOCAL_WRITE),
+        description=_tool_description(
+            "Compute the PRS scores associated with a trait for one or more genomes.",
+            """
+            ``trait_id`` may be an EFO or MONDO identifier. ``samples`` is always a
+            list (one genome is fine): each entry is ``Label=path`` or a bare path;
+            ``.parquet`` is a normalized genotype source. Every genome is auto-saved;
+            the return carries ``reports``, ``result_paths``, and (when models have
+            percentiles) ``html_url`` on HTTP or ``html_path`` on stdio — the
+            just-prs trait HTML report (same page as ``prs plot trait -o *.html``).
+            Pass ``result_paths`` to ``compare_genomes`` (2+), ``plot_trait_panel``,
+            or ``build_prs_prompt``.
+
+            **Profile (curation):** ``profile="curated"`` (default) returns an
+            interpreted *shortlist* — it drops toy scores (<10 variants), scores with
+            no performance evidence, scores below the C_wt coverage floor, and de-dups
+            score families. Use ``profile="all"`` for the raw panel.
+
+            ``interpret=True`` (default) attaches percentiles/quality per model.
+            Set ``interpret=False`` for raw scores only — the report then says so.
+            ``reference_restoration`` defaults to ``"auto"``. ``superpopulation``
+            may be a 1000G code or ``"auto"``. Set ``include_prompt=True`` to also
+            attach the just-prs LLM prompt covering every genome in this call.
+            """,
+        ),
+        annotations=ToolAnnotations(
+            title="Compute PRS by trait (give user html_url)",
+            **_LOCAL_WRITE,
+        ),
     )
     async def compute_prs_by_trait(
         trait_id: str,
-        vcf_path: str,
+        samples: list[str],
         ctx: Context,
-        genotypes_path: str | None = None,
         genome_build: str | None = None,
         include_children: bool = False,
         limit: int | None = None,
         interpret: bool = True,
+        include_prompt: bool = False,
         superpopulation: str = "EUR",
         panel: str | None = None,
         top_n: int | None = None,
@@ -1371,48 +1864,11 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         ancestry: str | None = None,
         reference_restoration: str = "auto",
         genotype_input_mode: str = "auto",
-    ) -> TraitPRSReport:
-        """Compute the PRS scores associated with a trait ontology ID.
-
-        ``trait_id`` may be an EFO or MONDO identifier. Set ``include_children``
-        to also score PGS IDs associated through descendant traits. ``limit`` caps
-        how many scores are *computed* and reports skipped IDs explicitly.
-
-        **Interpretation:** ``interpret=True`` (default) places each score on the
-        population distribution — per-row ``percentile`` (reference-panel method,
-        panel defaults to the server's, e.g. 1000g), ``percentile_reliable``, and a
-        quality label. Set ``interpret=False`` for raw scores only (faster, no
-        percentile lookups); the report then flags that percentiles were omitted.
-
-        **Profile (curation):** ``profile="curated"`` (default) returns an
-        interpreted *shortlist* — it applies live criteria (drops toy scores
-        <10 variants, scores with no performance evidence, scores below the C_wt
-        coverage floor, and de-dups score families to one best per publication) and
-        reports what it dropped in ``filter_summary`` / ``n_filtered``. Use
-        ``profile="all"`` for every associated score (the raw panel).
-
-        **Filters (apply in both profiles, before ``top_n``):** ``min_match_rate``,
-        ``min_auroc``, ``build`` (e.g. 'GRCh38'), and ``ancestry`` (matched against
-        each score's reference-panel ancestry). These raw knobs are the extended-mode
-        curation surface — using ``min_match_rate`` / ``min_auroc`` sets
-        ``needs_extended`` on the report as a breadcrumb.
-
-        ``top_n`` then caps how many surviving rows are *returned*: rows are ranked
-        best-coverage first (scored before failed, reliable percentile before not,
-        higher C_wt then match rate) and the rest trimmed, with ``n_omitted``
-        reporting the count. Trait-level counts and ``mean_match_rate`` always
-        reflect every computed score, so both filtering and trimming are explicit,
-        never silent.
-
-        **Reference restoration & ancestry.** ``reference_restoration`` (default
-        ``"auto"``) recovers absent-hom-ref coverage on WGS/array input (see
-        ``compute_prs``; the universe is resolved once for the whole panel).
-        ``superpopulation="auto"`` infers the sample's ancestry once and uses it for
-        every percentile (falling back to EUR with a warning if inference fails) —
-        otherwise pass an explicit 1000G code (AFR/AMR/EAS/EUR/SAS).
-        """
+    ) -> TraitPRSReports:
+        """Compute the PRS scores associated with a trait for one or more genomes."""
         if profile not in ("curated", "all"):
             raise ToolError("profile must be 'curated' or 'all'.")
+        genome_specs = _resolve_genome_samples(samples)
         b = client.build(settings, genome_build)
         try:
             with client.make_rest_client() as rest:
@@ -1426,187 +1882,239 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         n_total = len(pgs_ids)
         selected_ids = pgs_ids[:limit] if limit is not None and limit >= 0 else pgs_ids
         n_skipped = max(0, n_total - len(selected_ids))
+        n_genomes = len(genome_specs)
+        work_total = max(1, len(selected_ids) * n_genomes)
 
         await ctx.info(
-            f"Trait {trait.id} has {n_total} candidate PGS ID(s); scoring {len(selected_ids)}"
+            f"Trait {trait.id} has {n_total} candidate PGS ID(s); scoring {len(selected_ids)} "
+            f"on {n_genomes} genome(s)"
         )
-        await ctx.report_progress(progress=0, total=max(1, len(selected_ids)))
+        await ctx.report_progress(progress=0, total=work_total)
 
-        # Single batch path for both VCF and normalized-Parquet reuse: compute_prs_batch
-        # accepts genotypes_lf and attach_performance (F23), so the per-score genotypes
-        # loop + best_performance round-trip are gone. The batch continues past per-score
-        # errors and reports them in `outcomes`.
-        genotypes_lf = None
-        if genotypes_path:
-            import polars as pl
+        meta_by_id = await run_sync(lambda: _score_metadata_map(settings, selected_ids))
+        out_dir = results_dir(settings)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        safe_trait = trait.id.replace(":", "_").replace("/", "_")
+        reports: list[TraitPRSReport] = []
 
-            gpath = _require_file(genotypes_path, "Genotypes Parquet")
-            genotypes_lf = pl.scan_parquet(gpath)
-        else:
-            _require_file(vcf_path, "VCF")
+        import polars as pl
 
-        scope = await run_sync(lambda: _auto_scope(reference_restoration, vcf_path, genotypes_path))
+        for genome_idx, (label, sample_vcf, sample_geno) in enumerate(genome_specs):
+            genotypes_lf = None
+            if sample_geno:
+                gpath = _require_file(sample_geno, "Genotypes Parquet")
+                genotypes_lf = pl.scan_parquet(gpath)
+                batch_vcf = sample_vcf or str(gpath)
+            else:
+                batch_vcf = str(_require_file(sample_vcf or "", "VCF"))
 
-        # superpopulation="auto": infer the sample's ancestry once and reuse for every
-        # percentile (F19). Best-effort — fall back to EUR with a warning on failure.
-        resolved_superpop = superpopulation
-        ancestry_note: str | None = None
-        if superpopulation.strip().lower() == "auto":
-            anc_source = genotypes_path or vcf_path
-            try:
-                anc = await run_sync(
-                    lambda: client.make_catalog(settings).infer_ancestry(
-                        genotypes_path=anc_source,
-                        panel=client.panel(settings, panel),
-                        sample_build=b,
-                    )
-                )
-                resolved_superpop = anc.superpopulation
-                ancestry_note = (
-                    f"inferred ancestry {resolved_superpop} "
-                    f"({anc.confidence:.0%} conf) for percentiles"
-                )
-                await ctx.info(ancestry_note)
-            except Exception as exc:  # noqa: BLE001 — ancestry is best-effort
-                resolved_superpop = "EUR"
-                ancestry_note = f"ancestry inference failed ({exc}); defaulted to EUR"
-                await ctx.info(ancestry_note)
-
-        rows: list[TraitScoreRow] = []
-        meta_by_id: dict[str, dict] = {}
-        detected_genome_build: str | None = None
-        build_mismatch = False
-        try:
-            batch = await run_sync(
-                lambda: client.make_catalog(settings).compute_prs_batch(
-                    vcf_path=vcf_path,
-                    pgs_ids=selected_ids,
-                    genome_build=b,
-                    genotype_input_mode=genotype_input_mode,
-                    genotypes_lf=genotypes_lf,
-                    attach_performance=interpret,
-                    reference_restoration=scope,
+            scope = await run_sync(
+                lambda vcf=sample_vcf, geno=sample_geno: _auto_scope(
+                    reference_restoration, vcf, geno
                 )
             )
-            by_id = {result.pgs_id: result for result in batch.results}
-            errors = {o.pgs_id: o.error for o in batch.outcomes if o.status != "ok"}
-            # Join catalog metadata (genome_build / n_variants / weight_type / pgp_id)
-            # once for the F21 columns + curation, off the event loop (F21).
-            meta_by_id = await run_sync(lambda: _score_metadata_map(settings, selected_ids))
-            for pgs_id in selected_ids:
-                result = by_id.get(pgs_id)
-                if result is None:
-                    rows.append(
-                        TraitScoreRow(
-                            pgs_id=pgs_id,
-                            status="failed",
-                            error=errors.get(pgs_id) or "No result returned by batch scoring.",
+            resolved_superpop = superpopulation
+            ancestry_note: str | None = None
+            if superpopulation.strip().lower() == "auto":
+                anc_source = sample_geno or sample_vcf
+                try:
+                    anc = await run_sync(
+                        lambda src=anc_source: client.make_catalog(settings).infer_ancestry(
+                            genotypes_path=src,
+                            panel=client.panel(settings, panel),
+                            sample_build=b,
                         )
                     )
-                    continue
-                # Build detection (F4) is per-VCF, so the same verdict applies to every
-                # score — capture the first non-null reading for the report header.
-                if detected_genome_build is None and result.detected_genome_build:
-                    detected_genome_build = result.detected_genome_build
-                build_mismatch = build_mismatch or bool(result.build_mismatch)
-                rows.append(
-                    _trait_score_row(
-                        settings=settings,
-                        result=result,
-                        interpret=interpret,
-                        superpopulation=resolved_superpop,
-                        panel=panel,
-                        meta=meta_by_id.get(pgs_id),
+                    resolved_superpop = anc.superpopulation
+                    ancestry_note = (
+                        f"inferred ancestry {resolved_superpop} "
+                        f"({anc.confidence:.0%} conf) for percentiles"
+                    )
+                    await ctx.info(f"{label}: {ancestry_note}")
+                except Exception as exc:  # noqa: BLE001 — ancestry is best-effort
+                    resolved_superpop = "EUR"
+                    ancestry_note = f"ancestry inference failed ({exc}); defaulted to EUR"
+                    await ctx.info(f"{label}: {ancestry_note}")
+
+            rows: list[TraitScoreRow] = []
+            detected_genome_build: str | None = None
+            build_mismatch = False
+            try:
+                batch = await run_sync(
+                    lambda vcf=batch_vcf, lf=genotypes_lf, rest=scope: client.make_catalog(
+                        settings
+                    ).compute_prs_batch(
+                        vcf_path=vcf,
+                        pgs_ids=selected_ids,
+                        genome_build=b,
+                        genotype_input_mode=genotype_input_mode,
+                        genotypes_lf=lf,
+                        attach_performance=interpret,
+                        reference_restoration=rest,
                     )
                 )
-            await ctx.report_progress(progress=len(selected_ids), total=max(1, len(selected_ids)))
-        except Exception as exc:  # noqa: BLE001
-            rows = [
-                TraitScoreRow(pgs_id=pgs_id, status="failed", error=str(exc))
-                for pgs_id in selected_ids
-            ]
+                by_id = {result.pgs_id: result for result in batch.results}
+                errors = {o.pgs_id: o.error for o in batch.outcomes if o.status != "ok"}
+                for pgs_id in selected_ids:
+                    result = by_id.get(pgs_id)
+                    if result is None:
+                        rows.append(
+                            TraitScoreRow(
+                                pgs_id=pgs_id,
+                                status="failed",
+                                error=errors.get(pgs_id) or "No result returned by batch scoring.",
+                            )
+                        )
+                        continue
+                    if detected_genome_build is None and result.detected_genome_build:
+                        detected_genome_build = result.detected_genome_build
+                    build_mismatch = build_mismatch or bool(result.build_mismatch)
+                    rows.append(
+                        _trait_score_row(
+                            settings=settings,
+                            result=result,
+                            interpret=interpret,
+                            superpopulation=resolved_superpop,
+                            panel=panel,
+                            meta=meta_by_id.get(pgs_id),
+                        )
+                    )
+            except Exception as exc:  # noqa: BLE001
+                rows = [
+                    TraitScoreRow(pgs_id=pgs_id, status="failed", error=str(exc))
+                    for pgs_id in selected_ids
+                ]
 
-        # Trait-level counts reflect EVERY computed score (before curation/trim).
-        n_scored = sum(1 for row in rows if row.status == "scored")
-        n_failed = sum(1 for row in rows if row.status == "failed")
-        n_reliable = sum(1 for row in rows if row.percentile_reliable)
-        match_rates = [row.match_rate for row in rows if row.match_rate is not None]
-        mean_match_rate = sum(match_rates) / len(match_rates) if match_rates else None
-
-        # Curation + explicit filters (F21), then rank, then top_n trim — each step
-        # explicit and reported, never silent.
-        curated_rows, n_filtered, filter_summary = _apply_curation(
-            rows,
-            profile=profile,
-            meta_by_id=meta_by_id,
-            min_match_rate=min_match_rate,
-            min_auroc=min_auroc,
-            build=build,
-            ancestry=ancestry,
-        )
-        ranked = sorted(curated_rows, key=_row_rank_key, reverse=True)
-        returned = ranked if top_n is None else ranked[: max(0, top_n)]
-        n_omitted = len(curated_rows) - len(returned)
-        needs_extended = min_match_rate is not None or min_auroc is not None
-
-        summary = (
-            f"Scored {n_scored}/{len(selected_ids)} PGS ID(s) for {trait.label or trait.id} "
-            f"on {b}; {n_failed} failed, {n_skipped} skipped by limit"
-        )
-        if mean_match_rate is not None:
-            summary += f"; mean coverage {mean_match_rate:.0%}, {n_reliable} reliable percentile(s)"
-        summary += f"; reference_restoration={_scope_label(scope)}"
-        if not interpret and n_scored:
-            summary += (
-                "; percentiles omitted (interpret=False) — re-run with interpret=True to place "
-                "each score on the population distribution and get reliability/quality"
+            n_scored = sum(1 for row in rows if row.status == "scored")
+            n_failed = sum(1 for row in rows if row.status == "failed")
+            n_reliable = sum(1 for row in rows if row.percentile_reliable)
+            match_rates = [row.match_rate for row in rows if row.match_rate is not None]
+            mean_match_rate = sum(match_rates) / len(match_rates) if match_rates else None
+            curated_rows, n_filtered, filter_summary = _apply_curation(
+                rows,
+                profile=profile,
+                meta_by_id=meta_by_id,
+                min_match_rate=min_match_rate,
+                min_auroc=min_auroc,
+                build=build,
+                ancestry=ancestry,
             )
-        if ancestry_note:
-            summary += f"; {ancestry_note}"
-        if filter_summary:
-            summary += f"; {filter_summary}"
-        if n_omitted:
-            summary += f"; {n_omitted} row(s) trimmed from response by top_n={top_n}"
-        if build_mismatch:
-            summary += (
-                f"; WARNING: VCF build detected as {detected_genome_build} but scored on {b} "
-                "— coverage/percentiles are unreliable until resolved"
-            )
-        genome_label = Path(vcf_path).stem.split(".")[0]
+            ranked = sorted(curated_rows, key=_row_rank_key, reverse=True)
+            returned = ranked if top_n is None else ranked[: max(0, top_n)]
+            n_omitted = len(curated_rows) - len(returned)
+            needs_extended = min_match_rate is not None or min_auroc is not None
 
-        report = TraitPRSReport(
+            summary = (
+                f"Scored {n_scored}/{len(selected_ids)} PGS ID(s) for {trait.label or trait.id} "
+                f"on {label} ({b}); {n_failed} failed, {n_skipped} skipped by limit"
+            )
+            if n_genomes > 1:
+                summary += f"; {n_genomes} genomes in this call"
+            if mean_match_rate is not None:
+                summary += (
+                    f"; mean coverage {mean_match_rate:.0%}, {n_reliable} reliable percentile(s)"
+                )
+            summary += f"; reference_restoration={_scope_label(scope)}"
+            if not interpret and n_scored:
+                summary += (
+                    "; percentiles omitted (interpret=False) — re-run with interpret=True to "
+                    "place each score on the population distribution and get reliability/quality"
+                )
+            if ancestry_note:
+                summary += f"; {ancestry_note}"
+            if filter_summary:
+                summary += f"; {filter_summary}"
+            if n_omitted:
+                summary += f"; {n_omitted} row(s) trimmed from response by top_n={top_n}"
+            if build_mismatch:
+                summary += (
+                    f"; WARNING: VCF build detected as {detected_genome_build} but scored on {b} "
+                    "— coverage/percentiles are unreliable until resolved"
+                )
+
+            report = TraitPRSReport(
+                trait_id=trait.id,
+                label=trait.label or trait.id,
+                genome_build=b,
+                detected_genome_build=detected_genome_build,
+                build_mismatch=build_mismatch,
+                n_requested=len(selected_ids),
+                n_scored=n_scored,
+                n_failed=n_failed,
+                n_skipped=n_skipped,
+                n_reliable=n_reliable,
+                mean_match_rate=mean_match_rate,
+                n_returned=len(returned),
+                n_omitted=n_omitted,
+                profile=profile,
+                n_filtered=n_filtered,
+                filter_summary=filter_summary,
+                needs_extended=needs_extended,
+                needs_extended_hint=_NEEDS_EXTENDED_HINT if needs_extended else None,
+                rows=returned,
+                summary=summary + ".",
+                genome_label=label,
+            )
+            save_path = out_dir / f"{label}_{safe_trait}.json"
+            report.result_path = str(save_path)
+            save_path.write_text(report.model_dump_json(indent=2))
+            reports.append(report)
+            await ctx.report_progress(
+                progress=min(work_total, (genome_idx + 1) * len(selected_ids)),
+                total=work_total,
+            )
+
+        labels = [r.genome_label or f"sample_{i + 1}" for i, r in enumerate(reports)]
+        paths = [r.result_path for r in reports if r.result_path]
+        prompt = None
+        if include_prompt:
+            try:
+                prompt = _build_prs_prompt(
+                    reports,
+                    kind="trait_results",
+                    ancestry=superpopulation,
+                    model_scope="usable" if profile == "curated" else "all",
+                ).prompt
+            except ToolError:
+                prompt = None
+        html_path = None
+        if any(row.percentile is not None for report in reports for row in report.rows):
+            html_file = out_dir / f"{_safe_report_stem(*labels, safe_trait)}.html"
+            try:
+                html_path = str(
+                    _write_trait_html(
+                        reports,
+                        html_file,
+                        settings=settings,
+                        ancestry=superpopulation,
+                        model_scope="usable" if profile == "curated" else "all",
+                        panel=client.panel(settings, panel),
+                    )
+                )
+            except ToolError as exc:
+                log.info("Skipped trait HTML report: %s", exc)
+        who = ", ".join(labels)
+        batch_summary = (
+            f"Scored {trait.label or trait.id} on {n_genomes} genome(s) ({who}); "
+            f"saved {len(paths)} report(s)"
+        )
+        html_url = report_html_url(settings, html_path) if html_path else None
+        if html_url:
+            batch_summary += f"; open {html_url}"
+        elif html_path:
+            batch_summary += f"; HTML report at {html_path}"
+        return TraitPRSReports(
             trait_id=trait.id,
             label=trait.label or trait.id,
-            genome_build=b,
-            detected_genome_build=detected_genome_build,
-            build_mismatch=build_mismatch,
-            n_requested=len(selected_ids),
-            n_scored=n_scored,
-            n_failed=n_failed,
-            n_skipped=n_skipped,
-            n_reliable=n_reliable,
-            mean_match_rate=mean_match_rate,
-            n_returned=len(returned),
-            n_omitted=n_omitted,
-            profile=profile,
-            n_filtered=n_filtered,
-            filter_summary=filter_summary,
-            needs_extended=needs_extended,
-            needs_extended_hint=_NEEDS_EXTENDED_HINT if needs_extended else None,
-            rows=returned,
-            summary=summary + ".",
-            genome_label=genome_label,
+            n_samples=n_genomes,
+            sample_labels=labels,
+            result_paths=paths,
+            html_path=html_path,
+            html_url=html_url,
+            reports=reports,
+            prompt=prompt,
+            summary=batch_summary + ".",
         )
-
-        # Auto-save to disk so compare_genomes can load by path.
-        results_dir = Path(client.resolved_cache_dir(settings)) / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
-        safe_trait = trait.id.replace(":", "_").replace("/", "_")
-        save_path = results_dir / f"{genome_label}_{safe_trait}.json"
-        save_path.write_text(report.model_dump_json(indent=2))
-        report.result_path = str(save_path)
-
-        return report
 
     @mcp.tool(
         annotations=ToolAnnotations(title="PRS percentile", openWorldHint=True, **_CACHE_ONLY)
@@ -1622,8 +2130,10 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
         Uses the 3-tier fallback: precomputed reference-panel distributions
         (best), then a theoretical distribution, then an AUROC approximation.
-        ``superpopulation`` is a 1000G code (AFR/AMR/EAS/EUR/SAS). Pass
-        ``weight_mass_coverage`` (C_wt) from ``compute_prs`` so a deflated
+        ``superpopulation`` is a 1000G code (AFR/AMR/EAS/EUR/SAS) and should
+        match **that genome's** ancestry — when comparing people, call this
+        once per score×genome (or rely on ``compute_prs_by_trait(interpret=True)``).
+        Pass ``weight_mass_coverage`` (C_wt) from ``compute_prs`` so a deflated
         low-coverage percentile is flagged ``reliable=False`` with a caveat
         instead of presented as authoritative. Also returns the true z-score and
         reference mean/std used, so absolute risk can be computed without
@@ -1698,197 +2208,142 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
     def compare_genomes(
         result_paths: list[str],
         genome_labels: list[str] | None = None,
+        model_scope: str = "usable",
+        include_prompt: bool = True,
+        assistant: str = "other",
+        ancestry: str = "EUR",
     ) -> GenomeComparison:
-        """Compare PRS results across multiple genomes for the same trait(s).
+        """Compare saved by-trait PRS reports across two or more genomes.
 
-        ``result_paths`` — list of JSON file paths produced by ``compute_prs_by_trait``
-        (the ``result_path`` field in each ``TraitPRSReport``). At least two paths are
-        required. Each file may cover a different genome but they are grouped by trait.
+        ``result_paths`` — the ``result_paths`` list from ``compute_prs_by_trait``
+        (or any saved report JSONs). At least two paths are required. Files are
+        grouped by trait, so a family comparison across several traits is one call.
 
-        ``genome_labels`` — optional override labels (same length as ``result_paths``);
-        if omitted, labels are taken from each saved report's ``genome_label`` field or
-        inferred from the filename.
+        Rankings use just-prs ``summarize_trait_rows``: the **median** in-scope
+        percentile is the headline (not a single "best" model). High percentile is
+        not automatically good or bad — interpret direction from the trait.
 
-        Returns a ``GenomeComparison`` with per-trait rankings (sorted high→low
-        percentile — **no directionality judgment**), percentile spread, model
-        consistency, and a ``most_divergent_traits`` list for the LLM to interpret.
+        When every path is the same trait, ``include_prompt=True`` (default) attaches
+        the same multi-sample LLM prompt as ``prs prompt`` / the UI Ask-AI buttons.
         """
-        if len(result_paths) < 2:
-            raise ToolError("compare_genomes requires at least 2 result paths.")
-
-        reports: list[TraitPRSReport] = []
-        for i, p in enumerate(result_paths):
-            fp = Path(p)
-            if not fp.is_file():
-                raise ToolError(f"Result file not found: {p}")
-            report = TraitPRSReport.model_validate_json(fp.read_text())
-            if genome_labels and i < len(genome_labels):
-                report.genome_label = genome_labels[i]
-            elif not report.genome_label:
-                report.genome_label = fp.stem.split("_")[0]
-            reports.append(report)
-
-        # Group reports by trait_id.
-        from collections import defaultdict
-
-        by_trait: dict[str, list[TraitPRSReport]] = defaultdict(list)
-        for r in reports:
-            by_trait[r.trait_id].append(r)
-
-        trait_comparisons: list[TraitComparison] = []
-        for trait_id, trait_reports in by_trait.items():
-            if len(trait_reports) < 2:
-                continue
-            label = trait_reports[0].label
-
-            # Pick best-model percentile per genome: highest-coverage reliable model.
-            rankings: list[GenomeRanking] = []
-            for tr in trait_reports:
-                reliable_rows = [
-                    row
-                    for row in tr.rows
-                    if row.status == "scored"
-                    and row.percentile is not None
-                    and row.percentile_reliable
-                ]
-                best_row = (
-                    max(reliable_rows, key=lambda r: r.match_rate or 0) if reliable_rows else None
-                )
-                rankings.append(
-                    GenomeRanking(
-                        genome_label=tr.genome_label or "unknown",
-                        best_pgs_id=best_row.pgs_id if best_row else None,
-                        percentile=best_row.percentile if best_row else None,
-                        n_models_scored=tr.n_scored,
-                        n_reliable=tr.n_reliable,
-                        rank=0,
-                    )
-                )
-
-            # Sort high→low percentile, assign ranks.
-            rankings.sort(
-                key=lambda g: g.percentile if g.percentile is not None else -1,
-                reverse=True,
-            )
-            for idx, g in enumerate(rankings):
-                g.rank = idx + 1
-
-            percentiles = [g.percentile for g in rankings if g.percentile is not None]
-            spread = max(percentiles) - min(percentiles) if len(percentiles) >= 2 else None
-
-            # Model consistency: check if the rank order is the same across all
-            # reliable models (not just the best one).
-            consistency = "consistent"
-            if len(rankings) >= 2 and all(g.percentile is not None for g in rankings):
-                top_label = rankings[0].genome_label
-                for tr in trait_reports:
-                    if tr.genome_label != top_label:
-                        continue
-                    alt_reliable = [
-                        row
-                        for row in tr.rows
-                        if row.status == "scored"
-                        and row.percentile is not None
-                        and row.percentile_reliable
-                        and row.pgs_id != rankings[0].best_pgs_id
-                    ]
-                    second_genome = [g for g in rankings if g.genome_label != top_label]
-                    if alt_reliable and second_genome:
-                        for alt_row in alt_reliable:
-                            for sg_report in trait_reports:
-                                if sg_report.genome_label != second_genome[0].genome_label:
-                                    continue
-                                sg_row = next(
-                                    (
-                                        r
-                                        for r in sg_report.rows
-                                        if r.pgs_id == alt_row.pgs_id
-                                        and r.status == "scored"
-                                        and r.percentile is not None
-                                    ),
-                                    None,
-                                )
-                                if (
-                                    sg_row
-                                    and sg_row.percentile is not None
-                                    and alt_row.percentile is not None
-                                    and sg_row.percentile > alt_row.percentile
-                                ):
-                                    consistency = "mixed"
-                                    break
-
-            trait_comparisons.append(
-                TraitComparison(
-                    trait_id=trait_id,
-                    label=label,
-                    rankings=rankings,
-                    percentile_spread=spread,
-                    model_consistency=consistency,
-                )
-            )
-
-        # Sort most divergent traits.
-        divergent = sorted(
-            [tc for tc in trait_comparisons if tc.percentile_spread is not None],
-            key=lambda tc: tc.percentile_spread or 0,
-            reverse=True,
-        )
-
-        all_labels = list(dict.fromkeys(r.genome_label or "unknown" for r in reports))
-
-        summary_parts = [
-            f"Compared {len(all_labels)} genomes across {len(trait_comparisons)} trait(s)."
-        ]
-        if divergent:
-            summary_parts.append(
-                f"Most divergent: {divergent[0].label} "
-                f"(spread {divergent[0].percentile_spread:.1f} percentile points)."
-            )
-
-        return GenomeComparison(
-            genome_labels=all_labels,
-            n_traits=len(trait_comparisons),
-            traits=trait_comparisons,
-            most_divergent_traits=[tc.label for tc in divergent],
-            summary=" ".join(summary_parts),
+        reports = _load_trait_reports(result_paths, genome_labels)
+        return _compare_trait_reports(
+            reports,
+            model_scope=model_scope,
+            include_prompt=include_prompt,
+            assistant=assistant,
+            ancestry=ancestry,
         )
 
     @mcp.tool(
-        annotations=ToolAnnotations(title="Plot trait panel", **_CACHE_ONLY),
+        annotations=ToolAnnotations(title="Build PRS prompt", **_CACHE_ONLY),
     )
-    def plot_trait_panel(result_path: str, include_html: bool = False) -> TraitPanelPlot:
-        """Build a Plotly figure spec for a saved by-trait PRS report.
+    def build_prs_prompt(
+        result_paths: list[str],
+        kind: str = "trait_results",
+        genome_labels: list[str] | None = None,
+        ancestry: str = "EUR",
+        assistant: str = "other",
+        limit: int | None = None,
+        model_scope: str = "usable",
+        include_url: bool = False,
+        pgs_id: str | None = None,
+    ) -> PRSPrompt:
+        """Build the reusable just-prs LLM prompt from saved by-trait results.
 
-        Pass the ``result_path`` from a ``compute_prs_by_trait`` result (the report
-        is auto-saved as JSON). Returns a Plotly figure ({data, layout}) — NOT a
-        server-rendered image — placing one marker per scored model on a reference
-        normal curve at its percentile: marker shape encodes the model's quality
-        tier and color encodes reliability/outlier status. The client renders it
-        (Plotly.newPlot, plotly.io.from_json, or the optional ``html`` page). Set
-        ``include_html=True`` to also get a self-contained HTML page (loads
-        plotly.js from CDN) you can save and open in a browser.
+        This is the MCP equivalent of ``prs prompt`` / the UI Ask-AI buttons.
+        ``result_paths`` is always a list (one genome is fine; two or more
+        becomes a comparison-first prompt). The returned ``prompt`` can be
+        followed in this conversation or pasted into another assistant. Set
+        ``include_url=True`` with ``assistant`` claude/chatgpt/perplexity/grok
+        for a prefilled link.
+
+        ``kind``: ``trait_results`` (default, full per-model panel),
+        ``trait_summary`` (aggregated cards), or ``score`` (one PGS ID; pass
+        ``pgs_id`` or the first scored row is used).
         """
-        path = _require_file(result_path, "Trait report JSON")
-        try:
-            report = TraitPRSReport.model_validate_json(path.read_text())
-        except Exception as exc:  # noqa: BLE001
-            raise ToolError(f"Could not parse a trait report from {result_path}: {exc}") from exc
+        if not result_paths:
+            raise ToolError("build_prs_prompt requires at least one result_path.")
+        reports = _load_trait_reports(result_paths, genome_labels)
+        return _build_prs_prompt(
+            reports,
+            kind=kind,
+            ancestry=ancestry,
+            assistant=assistant,
+            limit=limit,
+            model_scope=model_scope,
+            include_url=include_url,
+            pgs_id=pgs_id,
+        )
 
-        figure, n_markers = _trait_panel_figure(report)
-        title = f"PRS panel — {report.label} ({report.trait_id})"
-        html = _trait_panel_html(figure, title) if include_html else None
+    @mcp.tool(
+        description=_tool_description(
+            "Write the just-prs trait HTML report and return a URL or file path.",
+            """
+            This is the MCP equivalent of ``prs plot trait ... -o intel_o_family.html``:
+            ``just_prs.viz.plot_trait_scores`` + ``save_trait_report``. The page has
+            the Vega-Lite panel, median cards, model table, and Ask-AI buttons.
+            ``result_paths`` is always a list (one genome is fine; two or more
+            overlay people). On Streamable HTTP ``html_url`` is served from this
+            same origin at ``/reports/<file>`` with no extra config.
+            """,
+        ),
+        annotations=ToolAnnotations(
+            title="Plot trait panel (give user html_url)",
+            **_LOCAL_WRITE,
+        ),
+    )
+    def plot_trait_panel(
+        result_paths: list[str],
+        output_path: str | None = None,
+        genome_labels: list[str] | None = None,
+        ancestry: str = "EUR",
+        model_scope: str = "usable",
+        panel: str | None = None,
+    ) -> TraitPanelPlot:
+        """Write the just-prs trait HTML report and return a URL or file path."""
+        if not result_paths:
+            raise ToolError("plot_trait_panel needs at least one result path.")
+        if model_scope not in _MODEL_SCOPES:
+            raise ToolError(f"model_scope must be one of: {', '.join(_MODEL_SCOPES)}")
+        reports = _load_trait_reports(result_paths, genome_labels)
+        primary = reports[0]
+        labels = [r.genome_label or f"sample_{i + 1}" for i, r in enumerate(reports)]
+        n_markers = sum(
+            1
+            for report in reports
+            for row in report.rows
+            if row.status == "scored" and row.percentile is not None
+        )
+        if output_path:
+            html_file = Path(output_path).expanduser()
+        else:
+            stem = _safe_report_stem(*labels, primary.trait_id)
+            html_file = results_dir(settings) / f"{stem}.html"
+        written = _write_trait_html(
+            reports,
+            html_file,
+            settings=settings,
+            ancestry=ancestry,
+            model_scope=model_scope,
+            panel=client.panel(settings, panel),
+        )
+        html_url = report_html_url(settings, written)
+        where = html_url or str(written)
         summary = (
-            f"Plotly panel for {report.label} ({report.trait_id}): {n_markers} model "
-            f"marker(s) on the reference curve"
+            f"just-prs HTML report for {primary.label} ({primary.trait_id}): "
+            f"{n_markers} model marker(s) across {len(reports)} genome(s) at {where}"
         )
         if n_markers == 0:
-            summary += " — no scored model had a percentile to plot (compute with interpret=True)"
+            summary += " — no scored model had a percentile (compute with interpret=True)"
         return TraitPanelPlot(
-            trait_id=report.trait_id,
-            label=report.label,
-            figure=figure,
+            trait_id=primary.trait_id,
+            label=primary.label,
+            html_path=str(written),
+            html_url=html_url,
             n_markers=n_markers,
-            html=html,
+            n_samples=len(reports),
+            sample_labels=labels,
             summary=summary + ".",
         )
 
@@ -1916,62 +2371,86 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
         Resource mirror of the ``list_genomes`` tool — the discovery surface a
         client enumerates to find the server-side paths it may pass as
-        ``vcf_path`` / ``genotypes_path``, plus the pre-configured samples it can
-        fetch via ``download_sample_genome``. JSON, no network access.
+        ``compute_prs`` / a ``compute_prs_by_trait`` ``samples`` entry, plus the
+        pre-configured genomes it can fetch via ``download_sample_genome``. JSON,
+        no network access.
         """
         return _scan_genome_catalog(settings).model_dump_json(indent=2)
 
     @mcp.prompt
-    def compute_prs_for_trait(trait: str, vcf_path: str = "<path/to/sample.vcf.gz>") -> str:
-        """Prompt template: find and compute PRS for a trait against a VCF."""
+    def compute_prs_for_trait(
+        trait: str,
+        samples: str = "Label=<path>",
+    ) -> str:
+        """Prompt template: find and compute PRS for a trait against one or more genomes.
+
+        ``samples`` is a comma-separated ``Label=path`` list (one genome is fine).
+        """
         return (
-            f"I want to compute polygenic risk scores for '{trait}' from the VCF at "
-            f"{vcf_path}. Search the PGS Catalog for relevant scores, normalize the "
-            "VCF, compute the PRS for the most relevant score(s), and interpret the "
-            "results (percentile and quality)."
+            f"I want to compute polygenic risk scores for '{trait}' on these genomes: "
+            f"{samples}. Search the PGS Catalog for the trait ID, normalize each VCF "
+            "if needed, call `compute_prs_by_trait(trait_id, samples=[...], "
+            "interpret=True)`, then `build_prs_prompt(result_paths=...)` for a "
+            "reusable write-up. If two or more genomes were scored, also call "
+            "`compare_genomes(result_paths=...)` and say who is higher/lower only "
+            "after checking trait directionality. REQUIRED: if the compute or "
+            "plot result has `html_url`, put that exact URL in your reply as a "
+            "markdown link and tell the user to open it; if only `html_path` is "
+            "set, tell them to open the file. Never paste the HTML."
         )
 
     @mcp.prompt
-    def interpret_prs_for_trait(trait: str, vcf_path: str = "<path/to/sample.vcf.gz>") -> str:
-        """Prompt template: the end-to-end methodology for an interpretable by-trait PRS read.
+    def interpret_prs_for_trait(
+        trait: str,
+        samples: str = "Label=<path>",
+    ) -> str:
+        """Prompt template: interpretable by-trait PRS for one or more genomes.
 
-        Encodes the 5-stage recipe (resolve → confirm ancestry → curated by-trait →
-        read shortlist concordance → caveats) so every client gets the methodology,
-        not just agents with it in local context (dogfooding F21).
+        Encodes the recipe (resolve → ancestry → curated compute → concordance →
+        compare when 2+ → caveats). ``samples`` is a comma-separated
+        ``Label=path`` list (one genome is fine).
         """
         return (
-            f"Produce an interpretable polygenic-risk read for '{trait}' from the VCF "
-            f"at {vcf_path}. A raw by-trait panel can be 100+ scores spanning the full "
-            "0–100 percentile range — your job is to trim it to a trustworthy shortlist "
-            "and report the consensus, not to dump every score. Follow this method:\n\n"
+            f"Produce an interpretable polygenic-risk read for '{trait}' from these "
+            f"genomes: {samples}. A raw by-trait panel can be 100+ scores spanning "
+            "the full 0–100 percentile range — trim it to a trustworthy shortlist "
+            "and report the consensus (and the between-person difference, if several "
+            "genomes). Follow this method:\n\n"
             "1. **Resolve the trait.** Use `search_traits` / `trait_info` to get the "
             "ontology ID (EFO or MONDO). If several traits match, confirm which one.\n"
-            "2. **Confirm ancestry.** The percentile is only meaningful when the "
-            "reference panel matches the person's genetic ancestry. Ask the user their "
-            "ancestry (or note the default EUR assumption) and pass it as "
-            "`superpopulation`. Flag, don't hide, an ancestry mismatch.\n"
+            "2. **Confirm ancestry.** Percentiles are only meaningful when the "
+            "reference panel matches each person's genetic ancestry. Ask (or note the "
+            "default EUR assumption) and pass it as `superpopulation`. Flag mismatches.\n"
             "3. **Curated by-trait computation.** Call `compute_prs_by_trait(trait_id, "
-            "vcf_path, interpret=True, profile='curated', superpopulation=<ancestry>)`. "
-            "The curated profile already drops toy scores, no-performance-evidence "
-            "scores, and low-C_wt-coverage scores, and de-dups score families — read "
-            "`filter_summary` / `n_filtered` so you can tell the user what was excluded "
-            "and why. (Use `profile='all'` only if explicitly asked for the raw panel.)\n"
-            "4. **Read the shortlist concordance.** Look at whether the surviving "
-            "high-quality models AGREE on the percentile, not just the single best one. "
-            "Note `weight_mass_coverage` (C_wt) and `percentile_reliable` — a tight "
-            "cluster of reliable models is a strong read; a wide spread is weak.\n"
-            "5. **State caveats.** Be explicit about coverage, ancestry match, model "
-            "quality tier, and that a PRS is one predisposition factor among many "
-            "(lifestyle, environment, other genetics) — not a diagnosis. For disease "
-            "traits with a z-score, call `absolute_risk` to translate the percentile "
-            "into a concrete lifetime probability.\n\n"
-            "Then summarize for a citizen scientist (you may use the "
-            "`interpret_trait_results` prompt for the write-up structure)."
+            "samples=[...], interpret=True, profile='curated', "
+            "superpopulation=<ancestry>)`. Read each report's `filter_summary` / "
+            "`n_filtered`. Use `profile='all'` only if asked.\n"
+            "4. **Compare when there are 2+ genomes.** Pass the returned "
+            "`result_paths` to `compare_genomes`. The headline is the median "
+            "in-scope percentile. Do not declare a winner until you know whether a "
+            "high percentile is favorable for this trait.\n"
+            "5. **Read shortlist concordance.** Do the surviving high-quality models "
+            "AGREE? Note `weight_mass_coverage` (C_wt) and `percentile_reliable`.\n"
+            "6. **Reusable write-up.** Call `build_prs_prompt(result_paths=...)` and "
+            "follow that prompt (or `interpret_trait_results`).\n"
+            "7. **Give the user the HTML report.** If `compute_prs_by_trait` or "
+            "`plot_trait_panel` returned `html_url`, your reply MUST include that "
+            "exact URL as a markdown link and tell the user to open it. Do not "
+            "skip it. If only `html_path` is set, tell them to open the file. "
+            "Never paste the HTML.\n"
+            "8. **State caveats.** Coverage, ancestry match, quality tier, and that a "
+            "PRS is one predisposition factor among many — not a diagnosis. For "
+            "disease traits with a z-score, call `absolute_risk`.\n"
         )
 
     @mcp.prompt
     def interpret_prs_result(pgs_id: str, trait: str, percentile: str = "", score: str = "") -> str:
-        """Prompt template: interpret a single PRS result for a citizen scientist."""
+        """Prompt template: interpret one PGS result for one genome.
+
+        Prefer ``build_prs_prompt(kind='score')`` when you have a saved report.
+        For several people, interpret each genome separately or use
+        ``build_prs_prompt`` / ``compare_genomes`` on the full set.
+        """
         header = (
             f"Interpret this Polygenic Risk Score (PRS) result for a citizen scientist.\n\n"
             f"Trait: {trait}\n"
@@ -1986,8 +2465,9 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             "Please try to use the PGS Catalog page link above for extra context. "
             "If you cannot access it, say that clearly instead of inventing details.\n\n"
             "Structure your response as follows (under 250 words):\n"
-            "1. **Verdict** — one bold sentence (e.g. 'Your genetic score for [trait] "
-            "is moderately elevated (74th percentile) with moderate confidence.')\n"
+            "1. **Verdict** — one bold sentence naming the person if several genomes "
+            "are in play (e.g. 'This genome's genetic score for [trait] is moderately "
+            "elevated (74th percentile) with moderate confidence.')\n"
             "2. **Key numbers** — 2-4 bullet points: percentile meaning, match "
             "quality, model confidence in plain language.\n"
             "3. **Context** — 1-2 sentences: what this trait IS (health, behavioral, "
@@ -2005,23 +2485,35 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
     @mcp.prompt
     def interpret_trait_results(trait: str, n_models: str = "", best_pgs_id: str = "") -> str:
-        """Prompt template: interpret combined PRS results across multiple models for one trait."""
+        """Prompt template: interpret one trait across models, for one genome or several.
+
+        Prefer ``build_prs_prompt`` (and ``compare_genomes`` when 2+ reports exist)
+        — those produce the same write-up as ``prs prompt`` / the UI Ask-AI buttons.
+        """
         header = f'Interpret these combined Polygenic Risk Score (PRS) results for "{trait}".\n\n'
         if n_models:
             header += f"Models computed: {n_models}\n"
         if best_pgs_id:
             header += (
-                f"Best model: {best_pgs_id}  https://www.pgscatalog.org/score/{best_pgs_id}/\n"
+                f"Most reliable model: {best_pgs_id}  "
+                f"https://www.pgscatalog.org/score/{best_pgs_id}/\n"
             )
         return (
             header + "\n"
             "Please try to use the PGS Catalog page link above for extra context. "
             "If you cannot access it, say that clearly instead of inventing details.\n\n"
+            "If several genomes were scored, lead with the between-person comparison "
+            "(median in-scope percentile per person via `compare_genomes`); do not "
+            "collapse them into one 'your score'. Check trait directionality before "
+            "calling anyone higher or lower.\n\n"
             "Structure your response as follows (under 300 words):\n"
             "1. **Verdict** — one bold sentence (e.g. 'Five models consistently "
-            "place your [trait] score in the top 10% with moderate confidence.')\n"
+            "place this genome's [trait] score in the top 10% with moderate "
+            "confidence.' or, for a comparison, 'Anton is higher than Livia on the "
+            "median usable models.').\n"
             "2. **Model agreement** — 2-3 bullet points: do models agree, percentile "
-            "spread, which model is best and why.\n"
+            "spread, which model is most reliable and why. Never say 'best of' on "
+            "direction-dependent traits.\n"
             "3. **What the percentile means** — 1-2 sentences in plain language. "
             "This is a genetic predisposition score, not a measurement of the trait "
             "itself.\n"

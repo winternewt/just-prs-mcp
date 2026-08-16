@@ -25,6 +25,14 @@ async def test_compute_prs_missing_genotypes(essentials_client):
         )
 
 
+async def test_compute_prs_by_trait_missing_sample(essentials_client):
+    with pytest.raises(Exception, match="Sample file not found"):
+        await essentials_client.call_tool(
+            "compute_prs_by_trait",
+            {"trait_id": "EFO_0001645", "samples": ["/no/such/file.vcf"]},
+        )
+
+
 async def test_normalize_vcf_missing_file(essentials_client):
     with pytest.raises(ToolError):
         await essentials_client.call_tool("normalize_vcf", {"vcf_path": "/no/such/file.vcf.gz"})

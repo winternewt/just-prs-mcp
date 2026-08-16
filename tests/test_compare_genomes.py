@@ -64,11 +64,14 @@ async def test_compare_genomes_basic(essentials_client, tmp_path):
     assert comp.n_traits == 1
     assert comp.genome_labels == ["anton", "livia"]
     assert len(comp.traits) == 1
+    assert comp.prompt and "across 2 samples" in comp.prompt
+    assert "anton" in comp.prompt.lower() and "livia" in comp.prompt.lower()
 
     tc = comp.traits[0]
     assert tc.trait_id == "EFO_0001645"
     assert tc.rankings[0].genome_label == "anton"
     assert tc.rankings[0].rank == 1
+    assert tc.rankings[0].median_percentile == pytest.approx(72.0)
     assert tc.rankings[1].genome_label == "livia"
     assert tc.rankings[1].rank == 2
     assert tc.percentile_spread == pytest.approx(27.0)
@@ -127,6 +130,7 @@ async def test_compare_genomes_multiple_traits(essentials_client, tmp_path):
     assert comp.n_traits == 2
     assert len(comp.most_divergent_traits) == 2
     assert comp.most_divergent_traits[0] == "DVT"
+    assert comp.prompt is None  # multi-trait: prompt is per-trait via build_prs_prompt
 
 
 async def test_compare_genomes_rejects_single_path(essentials_client, tmp_path):

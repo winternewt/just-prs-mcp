@@ -19,7 +19,7 @@ upstream **just-prs library** change live in `docs/just-prs-pending-fixes.md`.
   closed (tested & disproven). **F21** (filterable trait report + curated
   profile + `interpret_prs_for_trait` prompt + `prs-trait-interpretation`
   skill), **F23** (mode-gate visibility + `needs_extended` breadcrumb), and
-  **F27** (Plotly-JSON `plot_trait_panel`) were resolved in the wrapper on
+  **F27** (just-prs trait HTML via `html_path`) were resolved in the wrapper on
   2026-06-23 — see `docs/previous_issues.md`.
 - **Open, upstream-blocked → `docs/just-prs-pending-fixes.md`:** the library
   remainder of F2, F4, F9, F10, F11; the F15 coverage root cause (F18 ruled out
@@ -111,13 +111,10 @@ cached sample) and **F26** (cached genomes not exposed as an MCP resource) are n
 
 ## F27 — No plotting / visualization tool exposed by MCP *(wrapper resolved 2026-06-23; richer chart upstream)*
 
-**Resolved in the wrapper → `docs/previous_issues.md`.** Decision: emit a **Plotly
-figure spec (JSON)** the client renders, not a server-rendered PNG — more flexible
-(client can restyle / rasterize / drop into HTML+JS) and no heavy render
-dependency on the server. `plot_trait_panel(result_path, include_html=False)`
-returns a `TraitPanelPlot` (theoretical normal curve + one marker per scored model
-at its percentile; shape = quality tier, color = reliability/outlier — mirroring
-prs-ui's `bell_curve`), plus an optional self-contained HTML page.
+**Resolved in the wrapper → `docs/previous_issues.md`.** Decision: write the
+just-prs trait HTML report (`plot_trait_scores` + `save_trait_report`, same page
+as `prs plot trait -o intel_o_family.html`) and return ``html_path``. Stdio
+agents should tell the user to open that file.
 
 **Upstream remainder → `docs/just-prs-pending-fixes.md` F27:** the richer chart — a
 histogram of the 2,504 1000G reference individuals with the user's score marked —

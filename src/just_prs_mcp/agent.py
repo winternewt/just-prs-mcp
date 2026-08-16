@@ -9,9 +9,39 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import dataclass, field
 from typing import Any
 
 from just_prs_mcp.settings import Settings
+
+
+@dataclass(frozen=True)
+class AgentTurn:
+    """One natural-language turn against the in-memory MCP server."""
+
+    content: str
+    tool_names: list[str] = field(default_factory=list)
+    tool_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+
+def agent_turn_from_response(response: Any) -> AgentTurn:
+    """Extract the reply text and MCP tool calls from an Agno ``RunOutput``."""
+    if hasattr(response, "get_content_as_string"):
+        content = response.get_content_as_string()
+    else:
+        content = str(getattr(response, "content", response) or "")
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for execution in getattr(response, "tools", None) or []:
+        name = str(getattr(execution, "tool_name", "") or "")
+        args = getattr(execution, "tool_args", None) or {}
+        if not isinstance(args, dict):
+            args = {}
+        calls.append((name, args))
+    return AgentTurn(
+        content=content,
+        tool_names=[name for name, _args in calls],
+        tool_calls=calls,
+    )
 
 
 def _load_agent() -> type[Any]:
@@ -87,15 +117,26 @@ def create_agent(settings: Settings, mcp_tools: Any) -> Any:
             "Use the available MCP tools to answer questions; never invent tool results.",
             "For PRS results, cite PGS IDs and explain limitations plainly for a citizen "
             "scientist.",
-            "When a chart is requested, call plot_trait_panel after obtaining its result_path, "
-            "then report that you created a Plotly figure specification.",
+            "Always pass genomes as a samples list to compute_prs_by_trait "
+            "(one genome is a one-element list). Never pass vcf_path or "
+            "genotypes_path to that tool.",
+            "Then call compare_genomes / build_prs_prompt / plot_trait_panel on "
+            "the returned result_paths list. Never pass a singular result_path.",
+            "When compute_prs_by_trait or plot_trait_panel returns html_url, "
+            "your reply MUST include that exact URL as a markdown link and tell "
+            "the user to open it. Do not skip the link. Do not say the report "
+            "was written without quoting the URL. If only html_path is set "
+            "(stdio), tell the user to open that file. Never paste the HTML.",
+            "When a write-up is requested, call build_prs_prompt(result_paths=...) "
+            "and follow that prompt. Compare people by median in-scope percentile; "
+            "check trait directionality before saying who wins.",
         ],
         markdown=True,
-        tool_call_limit=30,
+        tool_call_limit=40,
     )
 
 
-async def run_agent_query_async(query: str, settings: Settings | None = None) -> str:
+async def run_agent_turn_async(query: str, settings: Settings | None = None) -> AgentTurn:
     """Run a natural-language query through an in-memory MCP-connected agent."""
     from agno.tools.mcp import MCPTools
     from fastmcp.client.transports import FastMCPTransport
@@ -113,12 +154,19 @@ async def run_agent_query_async(query: str, settings: Settings | None = None) ->
         ) as mcp_tools,
     ):
         response = await create_agent(resolved_settings, mcp_tools).arun(query)
+    return agent_turn_from_response(response)
 
-    if hasattr(response, "get_content_as_string"):
-        return response.get_content_as_string()
-    return str(getattr(response, "content", response))
+
+async def run_agent_query_async(query: str, settings: Settings | None = None) -> str:
+    """Run a natural-language query and return only the reply text."""
+    return (await run_agent_turn_async(query, settings)).content
+
+
+def run_agent_turn(query: str, settings: Settings | None = None) -> AgentTurn:
+    """Synchronously run :func:`run_agent_turn_async` for pytest integration tests."""
+    return asyncio.run(run_agent_turn_async(query, settings))
 
 
 def run_agent_query(query: str, settings: Settings | None = None) -> str:
     """Synchronously run :func:`run_agent_query_async` for pytest integration tests."""
-    return asyncio.run(run_agent_query_async(query, settings))
+    return run_agent_turn(query, settings).content

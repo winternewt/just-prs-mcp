@@ -270,7 +270,8 @@ class TraitScoreRow(BaseModel):
 
 
 class TraitPRSReport(BaseModel):
-    """Aggregate result for computing many PRS scores associated with one trait."""
+    """One genome's by-trait PRS panel. A call with several genomes returns
+    ``TraitPRSReports`` holding one of these per person."""
 
     trait_id: str = Field(description="Trait ontology ID used for lookup.")
     label: str = Field(description="Trait label.")
@@ -340,35 +341,82 @@ class TraitPRSReport(BaseModel):
     )
     result_path: str | None = Field(
         default=None,
-        description="Path where this result was auto-saved as JSON. Pass to ``compare_genomes`` "
-        "to build a cross-genome comparison without re-serializing the full report.",
+        description="Path where this genome's report was auto-saved as JSON. Collect every "
+        "path from a ``TraitPRSReports.result_paths`` list and pass that list to "
+        "``compare_genomes``, ``plot_trait_panel``, or ``build_prs_prompt``.",
     )
 
 
-class TraitPanelPlot(BaseModel):
-    """A Plotly figure spec for a trait's PRS panel (client renders it).
+class TraitPRSReports(BaseModel):
+    """By-trait PRS for one or more genomes (the ``compute_prs_by_trait`` return).
 
-    Returns the figure as a JSON-serializable Plotly object rather than a
-    server-rendered image, so the client can drop it into an HTML+JS page,
-    restyle it, or rasterize it to taste — and the server needs no heavy
-    rendering dependency (dogfooding F27).
+    Always a list — one genome is just ``n_samples=1``. Pass ``result_paths`` to
+    ``compare_genomes`` (2+), ``plot_trait_panel``, or ``build_prs_prompt``.
+    """
+
+    trait_id: str = Field(description="Trait ontology ID used for lookup.")
+    label: str = Field(description="Trait label.")
+    n_samples: int = Field(description="How many genomes were scored (always ≥ 1).")
+    sample_labels: list[str] = Field(description="Genome labels, same order as reports.")
+    result_paths: list[str] = Field(
+        description="Saved JSON path per genome. Pass this list to compare / plot / prompt tools."
+    )
+    html_path: str | None = Field(
+        default=None,
+        description="Server filesystem path of the just-prs trait HTML report "
+        "(same page as ``prs plot trait -o intel_o_family.html``). Use this "
+        "only when ``html_url`` is absent (stdio). Tell the user to open the "
+        "file. Never inline the HTML.",
+    )
+    html_url: str | None = Field(
+        default=None,
+        description="REQUIRED when set: browser URL for the same report on this "
+        "FastMCP HTTP origin (``/reports/<file>``). Put this exact URL in your "
+        "reply as a markdown link and tell the user to open it. Do not skip it. "
+        "Do not fetch or paste the HTML. Present on Streamable HTTP / SSE with "
+        "no extra config.",
+    )
+    reports: list[TraitPRSReport] = Field(description="Per-genome trait reports, same order.")
+    prompt: str | None = Field(
+        default=None,
+        description="Optional just-prs LLM prompt covering every genome (same text as "
+        "``prs prompt`` / the UI Ask-AI buttons). Present when include_prompt=True.",
+    )
+    summary: str = Field(description="Human-readable summary of the whole call.")
+
+
+class TraitPanelPlot(BaseModel):
+    """A just-prs trait HTML report written to disk.
+
+    Same standalone page as ``prs plot trait -o *.html`` / the UI trait panel:
+    Vega-Lite bell curve, median cards, model table, Ask-AI buttons. Prefer
+    ``html_url`` (HTTP) over ``html_path`` (stdio). Never paste the HTML.
     """
 
     trait_id: str = Field(description="Trait ontology ID plotted.")
     label: str = Field(description="Trait label.")
-    plot_format: str = Field(default="plotly", description="Figure spec format ('plotly').")
-    figure: dict = Field(
-        description="Plotly figure spec ({data, layout}) — pass to Plotly.newPlot or "
-        "plotly.io.from_json. Markers are one-per-scored-model on a reference normal "
-        "curve: marker shape encodes quality tier, color encodes reliability/outlier."
+    html_path: str = Field(
+        description="Server filesystem path of the written just-prs HTML report. "
+        "Use only when ``html_url`` is absent (stdio): tell the user to open "
+        "this file. Never paste the HTML."
     )
-    n_markers: int = Field(description="Number of model markers placed on the curve.")
-    html: str | None = Field(
+    html_url: str | None = Field(
         default=None,
-        description="Optional self-contained HTML page (loads plotly.js from CDN) rendering "
-        "the figure — present only when include_html=True. Save and open in a browser.",
+        description="REQUIRED when set: browser URL for this report on the "
+        "FastMCP HTTP origin (``/reports/<file>``). Put this exact URL in your "
+        "reply as a markdown link and tell the user to open it. Do not skip it. "
+        "Do not fetch or paste the HTML.",
     )
-    summary: str = Field(description="Human-readable summary of what was plotted.")
+    n_markers: int = Field(description="Number of scored models with a percentile on the chart.")
+    n_samples: int = Field(
+        default=1,
+        description="Number of genomes overlaid on the panel (1 = single-genome markers).",
+    )
+    sample_labels: list[str] = Field(
+        default_factory=list,
+        description="Genome labels drawn on the panel, in overlay order.",
+    )
+    summary: str = Field(description="Human-readable summary of what was written.")
 
 
 class PrevalenceRow(BaseModel):
@@ -509,6 +557,16 @@ class GenomeRanking(BaseModel):
     percentile: float | None = Field(
         default=None, description="Best-model percentile (0-100), or null if none reliable."
     )
+    median_percentile: float | None = Field(
+        default=None,
+        description="Median percentile across in-scope models (just-prs summarize_trait_rows). "
+        "This is the comparison headline; best-model percentile is secondary context.",
+    )
+    scope_label: str | None = Field(
+        default=None,
+        description="just-prs model-scope label used for the median "
+        "(e.g. 'based on N usable models').",
+    )
     n_models_scored: int = Field(description="Total models scored for this genome × trait.")
     n_reliable: int = Field(description="Models with reliable percentiles.")
     rank: int = Field(
@@ -523,11 +581,13 @@ class TraitComparison(BaseModel):
     trait_id: str = Field(description="Trait ontology ID.")
     label: str = Field(description="Trait label.")
     rankings: list[GenomeRanking] = Field(
-        description="Genomes ranked by best-model percentile, highest first."
+        description="Genomes ranked by median in-scope percentile (headline), highest first. "
+        "best-model percentile on each ranking is secondary context."
     )
     percentile_spread: float | None = Field(
         default=None,
-        description="Max minus min best-model percentile across genomes — magnitude of divergence.",
+        description="Max minus min median in-scope percentile across genomes — magnitude of "
+        "divergence. Falls back to best-model percentiles if no median is available.",
     )
     model_consistency: str = Field(
         description="'consistent' if all genomes' reliable models agree on rank order, "
@@ -545,4 +605,45 @@ class GenomeComparison(BaseModel):
         description="Trait labels sorted by percentile_spread descending — traits where the "
         "genomes differ most, for the LLM to highlight."
     )
+    model_scope: str = Field(
+        default="usable",
+        description="just-prs trait-summary scope used for medians (usable / all / "
+        "high_quality / high_moderate).",
+    )
+    prompt: str | None = Field(
+        default=None,
+        description="just-prs multi-sample LLM prompt (same text as ``prs prompt`` / the UI "
+        "Ask-AI buttons). Present when include_prompt=True and every path is the same "
+        "trait. Multi-trait comparisons leave this null — call build_prs_prompt per trait.",
+    )
     summary: str = Field(description="Human-readable summary of the comparison.")
+
+
+class PRSPrompt(BaseModel):
+    """Reusable LLM interpretation prompt generated by just-prs (``prs prompt``)."""
+
+    kind: str = Field(
+        description="'score' (one PGS result), 'trait_summary' (aggregated cards), or "
+        "'trait_results' (full per-model panel; multi-sample when several genomes)."
+    )
+    trait: str = Field(description="Trait label used in the prompt.")
+    n_samples: int = Field(description="Number of genomes covered by the prompt.")
+    sample_names: list[str] = Field(description="Genome labels in prompt order.")
+    model_scope: str = Field(
+        description="just-prs model scope (usable / all / high_quality / high_moderate)."
+    )
+    assistant: str = Field(
+        description="Character-budget target: claude, chatgpt, perplexity, grok, or other."
+    )
+    char_limit: int = Field(description="Character budget applied to the prompt.")
+    prompt_chars: int = Field(description="Length of the returned prompt text.")
+    prompt: str = Field(
+        description="Ready-to-paste interpretation prompt. Pipe it into another LLM, or "
+        "follow it yourself. Multi-sample prompts are comparison-first."
+    )
+    url: str | None = Field(
+        default=None,
+        description="Optional prefilled assistant URL (claude / chatgpt / perplexity / grok) "
+        "when include_url=True. 'other' is paste-only.",
+    )
+    summary: str = Field(description="Human-readable summary of what the prompt covers.")

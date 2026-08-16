@@ -72,4 +72,35 @@ async def test_agno_mcp_tools_connect_to_in_memory_server():
 
     transport = FastMCPTransport(build_server(mode="essentials", settings=Settings()))
     async with transport.connect_session() as session, MCPTools(session=session) as mcp_tools:
-        assert {"search_scores", "compute_prs", "plot_trait_panel"} <= set(mcp_tools.functions)
+        assert {
+            "search_scores",
+            "compute_prs",
+            "plot_trait_panel",
+            "build_prs_prompt",
+            "compare_genomes",
+        } <= set(mcp_tools.functions)
+
+
+def test_agent_turn_from_response_extracts_tool_calls():
+    """Pure parser for Agno RunOutput — no LLM, no network."""
+    from types import SimpleNamespace
+
+    from just_prs_mcp.agent import agent_turn_from_response
+
+    response = SimpleNamespace(
+        content="Anton is higher on the median usable models.",
+        tools=[
+            SimpleNamespace(
+                tool_name="compute_prs_by_trait",
+                tool_args={"samples": ["Anton=/tmp/a.parquet", "Livia=/tmp/b.parquet"]},
+            ),
+            SimpleNamespace(
+                tool_name="compare_genomes",
+                tool_args={"result_paths": ["/tmp/a.json", "/tmp/b.json"]},
+            ),
+        ],
+    )
+    turn = agent_turn_from_response(response)
+    assert "median" in turn.content
+    assert turn.tool_names == ["compute_prs_by_trait", "compare_genomes"]
+    assert turn.tool_calls[0][1]["samples"][0].startswith("Anton=")

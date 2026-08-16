@@ -221,17 +221,16 @@ async def test_compute_prs_by_trait_top_n_trims_and_ranks(essentials_client, mon
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
         # profile="all": exercise top_n trimming itself, not the curated criteria.
-        # interpret=False: this test is about ranking/trimming, not percentiles — and it
-        # also exercises the interpret=False breadcrumb.
+        # interpret=False: ranking/trimming, plus the interpret=False breadcrumb.
         {
             "trait_id": "MONDO_0005148",
-            "vcf_path": str(vcf),
+            "samples": [str(vcf)],
             "top_n": 2,
             "profile": "all",
             "interpret": False,
         },
     )
-    report = result.data
+    report = result.data.reports[0]
     # Opting out of interpretation is flagged, not silent (the message-(6) footgun).
     assert "interpret=True" in report.summary
 
@@ -325,9 +324,9 @@ async def test_compute_prs_by_trait_attaches_performance(essentials_client, monk
 
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
-        {"trait_id": "MONDO_0005148", "vcf_path": str(vcf), "interpret": True},
+        {"trait_id": "MONDO_0005148", "samples": [str(vcf)], "interpret": True},
     )
-    report = result.data
+    report = result.data.reports[0]
     rows = report.rows
 
     assert rows and all(r.auroc_estimate == 0.78 for r in rows)
@@ -906,9 +905,9 @@ async def test_compute_prs_by_trait_profile_all_populates_columns(
 
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
-        {"trait_id": "MONDO_0005393", "vcf_path": str(vcf), "interpret": True, "profile": "all"},
+        {"trait_id": "MONDO_0005393", "samples": [str(vcf)], "interpret": True, "profile": "all"},
     )
-    report = result.data
+    report = result.data.reports[0]
 
     assert report.profile == "all"
     assert report.n_scored == 4 and report.n_returned == 4 and report.n_filtered == 0
@@ -933,9 +932,9 @@ async def test_compute_prs_by_trait_curated_applies_criteria(
 
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
-        {"trait_id": "MONDO_0005393", "vcf_path": str(vcf), "interpret": True},
+        {"trait_id": "MONDO_0005393", "samples": [str(vcf)], "interpret": True},
     )
-    report = result.data
+    report = result.data.reports[0]
 
     # Trait-level counts still reflect all four computed scores.
     assert report.profile == "curated"
@@ -962,21 +961,22 @@ async def test_compute_prs_by_trait_raw_knobs_set_needs_extended(
         "compute_prs_by_trait",
         {
             "trait_id": "MONDO_0005393",
-            "vcf_path": str(vcf),
+            "samples": [str(vcf)],
             "interpret": True,
             "profile": "all",
             "min_auroc": 0.5,
         },
     )
-    report = result.data
+    report = result.data.reports[0]
 
     assert report.needs_extended is True
     assert report.needs_extended_hint and "extended" in report.needs_extended_hint
 
 
-async def test_plot_trait_panel_builds_plotly_figure(essentials_client, monkeypatch, tmp_path):
-    """F27: plot_trait_panel turns a saved report into a Plotly figure with one
-    marker per scored, percentiled model."""
+async def test_plot_trait_panel_writes_just_prs_html(essentials_client, monkeypatch, tmp_path):
+    """F27: plot_trait_panel writes the just-prs trait HTML report and returns its path."""
+    from pathlib import Path
+
     from just_prs_mcp import client as mcp_client
 
     monkeypatch.setattr(mcp_client, "make_rest_client", FakeCuratedRest)
@@ -985,31 +985,68 @@ async def test_plot_trait_panel_builds_plotly_figure(essentials_client, monkeypa
     vcf = tmp_path / "sample.vcf"
     vcf.write_text("##fileformat=VCFv4.2\n")
 
-    report = (
+    batch = (
         await essentials_client.call_tool(
             "compute_prs_by_trait",
             {
                 "trait_id": "MONDO_0005393",
-                "vcf_path": str(vcf),
+                "samples": [str(vcf)],
                 "interpret": True,
                 "profile": "all",
             },
         )
     ).data
-    assert report.result_path
+    assert batch.result_paths and batch.n_samples == 1
+    assert batch.html_path
+    compute_html = Path(batch.html_path)
+    assert compute_html.is_file()
+    assert "Ask" in compute_html.read_text()
 
     plot = (
         await essentials_client.call_tool(
-            "plot_trait_panel", {"result_path": report.result_path, "include_html": True}
+            "plot_trait_panel",
+            {"result_paths": batch.result_paths},
         )
     ).data
 
-    assert plot.plot_format == "plotly"
     assert plot.n_markers == 4  # all four scored rows carry a percentile
-    # Two traces: the reference curve and the model markers.
-    assert len(plot.figure["data"]) == 2
-    assert plot.figure["data"][1]["x"] == [82.0, 82.0, 82.0, 82.0]
-    assert plot.html and "plotly" in plot.html.lower()
+    html = Path(plot.html_path)
+    assert html.is_file()
+    text = html.read_text()
+    assert "Ask" in text
+    assert "vega" in text.lower() or "Vega" in text
+
+
+async def test_compute_prs_by_trait_scores_every_sample(essentials_client, monkeypatch, tmp_path):
+    """samples is always a list — two genomes yield two saved reports."""
+    from just_prs_mcp import client as mcp_client
+
+    monkeypatch.setattr(mcp_client, "make_rest_client", FakeCuratedRest)
+    monkeypatch.setattr(mcp_client, "make_catalog", lambda settings: FakeCuratedCatalog())
+
+    anton = tmp_path / "anton.vcf"
+    livia = tmp_path / "livia.vcf"
+    anton.write_text("##fileformat=VCFv4.2\n")
+    livia.write_text("##fileformat=VCFv4.2\n")
+
+    batch = (
+        await essentials_client.call_tool(
+            "compute_prs_by_trait",
+            {
+                "trait_id": "MONDO_0005393",
+                "samples": [f"Anton={anton}", f"Livia={livia}"],
+                "interpret": True,
+                "profile": "all",
+            },
+        )
+    ).data
+
+    assert batch.n_samples == 2
+    assert batch.sample_labels == ["Anton", "Livia"]
+    assert len(batch.reports) == 2
+    assert len(batch.result_paths) == 2
+    assert all(path.endswith(".json") for path in batch.result_paths)
+    assert [r.genome_label for r in batch.reports] == ["Anton", "Livia"]
 
 
 async def test_interpret_prs_for_trait_prompt_registered(essentials_client):

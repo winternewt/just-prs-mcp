@@ -196,12 +196,8 @@ wrapper will join them onto `TraitScoreRow` the moment they are available
 > plot both surfaces want remains blocked on the accessor below.
 
 **Status: NEW (2026-06-23), from the remote-deployment plotting pass.** The MCP wrapper
-now ships `plot_trait_panel`, which returns a **Plotly figure spec (JSON)** the client
-renders — a *theoretical* normal curve with one marker per scored model placed at its
-percentile (marker shape = quality tier, color = reliability/outlier), mirroring the
-existing prs-ui `bell_curve` data shape (`prs-ui/prs_ui/mixin.py`,
-`_quality_marker_shape` / `_bell_curve_marker` / the `percentile_chart` dict). That works
-with today's data and needs no server-side render dependency.
+now writes the just-prs trait HTML report (`plot_trait_scores` + `save_trait_report`)
+and returns ``html_path``. That is the same page as ``prs plot trait -o *.html``.
 
 What it **cannot** do today is the more informative chart: a **histogram of the 2,504
 1000G reference individuals' scores with the user's score marked**. The library exposes
