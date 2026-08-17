@@ -2,8 +2,286 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from just_prs.models import TraitInfo
+
+from just_prs_mcp.models import NormalizeResult, OpResult, TraitPRSReports
+from tests.job_helpers import unwrap_job
+
+
+class _HeartbeatContext:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    async def info(self, message: str) -> None:
+        self.messages.append(message)
+
+
+async def test_run_sync_with_heartbeat_keeps_idle_clients_alive() -> None:
+    import time
+
+    from just_prs_mcp.tools.compute import _run_sync_with_heartbeat
+
+    context = _HeartbeatContext()
+    result = await _run_sync_with_heartbeat(
+        lambda: (time.sleep(0.04), "done")[1],
+        ctx=context,  # type: ignore[arg-type]
+        message="still working",
+        interval=0.01,
+    )
+
+    assert result == "done"
+    assert context.messages
+    assert set(context.messages) == {"still working"}
+
+
+async def test_native_worker_success_uses_fresh_subprocess() -> None:
+    import os
+
+    from just_prs_mcp.native_worker import WorkerKind, run_native_workload
+
+    context = _HeartbeatContext()
+    first = await run_native_workload(
+        WorkerKind.PROBE,
+        {"action": "success"},
+        ctx=context,
+        message="still isolated",
+        interval=0.01,
+    )
+    assert first["pid"] != os.getpid()
+
+    second = await run_native_workload(
+        WorkerKind.PROBE,
+        {"action": "success"},
+        ctx=context,
+        message="replacement worker",
+        interval=0.01,
+    )
+    assert second["pid"] != os.getpid()
+    assert second["pid"] != first["pid"]
+
+
+async def test_native_worker_captures_structured_exception() -> None:
+    from just_prs_mcp.native_worker import (
+        NativeWorkerError,
+        WorkerFailureKind,
+        WorkerKind,
+        run_native_workload,
+    )
+
+    context = _HeartbeatContext()
+    with pytest.raises(NativeWorkerError) as caught:
+        await run_native_workload(
+            WorkerKind.PROBE,
+            {"action": "exception", "message": "duckdb setup failed"},
+            ctx=context,
+            message="worker should raise",
+            interval=0.01,
+        )
+    assert caught.value.kind is WorkerFailureKind.EXCEPTION
+    assert not caught.value.is_native_crash
+    assert "duckdb setup failed" in str(caught.value)
+    assert caught.value.error_type == "RuntimeError"
+
+
+async def test_native_worker_captures_stderr() -> None:
+    from just_prs_mcp.native_worker import NativeWorkerError, WorkerKind, run_native_workload
+
+    context = _HeartbeatContext()
+    printed = await run_native_workload(
+        WorkerKind.PROBE,
+        {"action": "stderr", "message": "hello from isolated worker"},
+        ctx=context,
+        message="worker should print",
+        interval=0.01,
+    )
+    assert "pid" in printed
+
+    with pytest.raises(NativeWorkerError) as caught:
+        await run_native_workload(
+            WorkerKind.PROBE,
+            {"action": "exception", "message": "boom with traceback"},
+            ctx=context,
+            message="worker should raise",
+            interval=0.01,
+        )
+    assert "boom with traceback" in caught.value.stderr
+    assert "RuntimeError" in caught.value.stderr
+
+
+async def test_native_worker_classifies_signal_exit() -> None:
+    from just_prs_mcp.native_worker import (
+        NativeWorkerError,
+        WorkerFailureKind,
+        WorkerKind,
+        run_native_workload,
+    )
+
+    context = _HeartbeatContext()
+    with pytest.raises(NativeWorkerError) as caught:
+        await run_native_workload(
+            WorkerKind.PROBE,
+            {"action": "signal"},
+            ctx=context,
+            message="worker should abort",
+            interval=0.01,
+        )
+    assert caught.value.kind is WorkerFailureKind.SIGNAL
+    assert caught.value.is_native_crash
+    assert caught.value.signal_number is not None
+    assert "preserved" in str(caught.value)
+
+
+def test_restoration_scope_roundtrip() -> None:
+    from just_prs.chip_coverage import Chip
+
+    from just_prs_mcp.native_worker import dump_restoration, load_restoration
+
+    assert load_restoration(dump_restoration(True)) is True
+    assert load_restoration(dump_restoration(False)) is False
+    assert load_restoration(dump_restoration(Chip.GSA_V3)) is Chip.GSA_V3
+    path = Path("custom-scope.parquet")
+    assert load_restoration(dump_restoration(path)) == path
+
+
+async def test_native_worker_crash_isolates_one_pgs_without_losing_others(
+    monkeypatch,
+) -> None:
+    from just_prs.models import PRSResult
+
+    from just_prs_mcp.native_worker import WorkerKind
+    from just_prs_mcp.native_worker import run_native_workload as real_run
+    from just_prs_mcp.settings import Settings
+    from just_prs_mcp.tools import compute as compute_mod
+
+    async def _fake_process(kind, payload, **kwargs):
+        pgs_ids = payload["pgs_ids"]
+        if "PGS_BAD" in pgs_ids:
+            await real_run(WorkerKind.PROBE, {"action": "signal"}, **kwargs)
+        return _batch_result(
+            [
+                PRSResult(
+                    pgs_id=pgs_id,
+                    score=1.0,
+                    variants_matched=1,
+                    variants_total=1,
+                    match_rate=1.0,
+                )
+                for pgs_id in pgs_ids
+            ]
+        ).model_dump(mode="json")
+
+    monkeypatch.setattr(compute_mod, "run_native_workload", _fake_process)
+    context = _HeartbeatContext()
+    result = await compute_mod._compute_catalog_batch(
+        Settings(isolate_native_scoring=True),
+        vcf_path="sample.vcf",
+        genotypes_path="sample.parquet",
+        pgs_ids=["PGS_GOOD_1", "PGS_BAD", "PGS_GOOD_2"],
+        genome_build="GRCh38",
+        genotype_input_mode="auto",
+        attach_performance=True,
+        reference_restoration=False,
+        ctx=context,  # type: ignore[arg-type]
+        heartbeat_message="still working",
+    )
+
+    assert [item.pgs_id for item in result.results] == ["PGS_GOOD_1", "PGS_GOOD_2"]
+    assert result.failed_ids == ["PGS_BAD"]
+    assert result.n_ok == 2 and result.n_failed == 1
+    failed = next(item for item in result.outcomes if item.pgs_id == "PGS_BAD")
+    assert "other trait scores were preserved" in (failed.error or "")
+    assert any("splitting" in message for message in context.messages)
+
+
+async def test_native_worker_python_failure_does_not_bisect(monkeypatch) -> None:
+    from just_prs_mcp.native_worker import NativeWorkerError, WorkerFailureKind
+    from just_prs_mcp.settings import Settings
+    from just_prs_mcp.tools import compute as compute_mod
+
+    async def _fake_process(kind, payload, **kwargs):
+        raise NativeWorkerError(
+            WorkerFailureKind.EXCEPTION,
+            "Native worker RuntimeError: worker init failed",
+            workload=str(kind),
+            pgs_ids=list(payload["pgs_ids"]),
+            error_type="RuntimeError",
+        )
+
+    monkeypatch.setattr(compute_mod, "run_native_workload", _fake_process)
+    context = _HeartbeatContext()
+    result = await compute_mod._compute_catalog_batch(
+        Settings(isolate_native_scoring=True),
+        vcf_path="sample.vcf",
+        genotypes_path="sample.parquet",
+        pgs_ids=["PGS_GOOD_1", "PGS_BAD", "PGS_GOOD_2"],
+        genome_build="GRCh38",
+        genotype_input_mode="auto",
+        attach_performance=True,
+        reference_restoration=False,
+        ctx=context,  # type: ignore[arg-type]
+        heartbeat_message="still working",
+    )
+
+    assert result.results == []
+    assert result.failed_ids == ["PGS_GOOD_1", "PGS_BAD", "PGS_GOOD_2"]
+    assert result.n_failed == 3
+    assert all("worker init failed" in (item.error or "") for item in result.outcomes)
+    assert not any("splitting" in message for message in context.messages)
+
+
+async def test_stdio_server_survives_native_worker_termination(tmp_path) -> None:
+    from fastmcp.client import Client
+    from fastmcp.client.transports import StdioTransport
+
+    from just_prs_mcp.agent import stdio_mcp_server_params
+    from just_prs_mcp.settings import Settings
+
+    vcf = tmp_path / "tiny.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    settings = Settings(
+        cache_dir=str(tmp_path),
+        isolate_native_scoring=True,
+        job_grace_seconds=0.0,
+        log_file="off",
+    )
+    params = stdio_mcp_server_params(settings)
+    env = dict(params.env or {})
+    env["PRS_MCP_TEST_WORKER_ACTION"] = "signal"
+    transport = StdioTransport(
+        command=params.command,
+        args=list(params.args or []),
+        env=env,
+        keep_alive=False,
+    )
+    async with Client(transport) as client:
+        submitted = (
+            await client.call_tool(
+                "compute_prs_batch",
+                {"vcf_path": str(vcf), "pgs_ids": ["PGS000001"]},
+            )
+        ).data
+        assert submitted.job_id
+        assert submitted.status in {"queued", "running", "failed"}
+        polled = submitted
+        for _ in range(20):
+            if polled.status in {"done", "failed"}:
+                break
+            polled = (
+                await client.call_tool(
+                    "prs_job_status",
+                    {"job_id": submitted.job_id, "wait_seconds": 1},
+                )
+            ).data
+        assert polled.status == "failed"
+        error = (polled.error or polled.message or "").lower()
+        assert "signal" in error or "abrt" in error or "preserved" in error
+        quality = (await client.call_tool("assess_quality", {"match_rate": 0.9, "auroc": 0.8})).data
+        assert quality.quality_label
+        tools = {tool.name for tool in await client.list_tools()}
+        assert "prs_job_status" in tools
 
 
 class FakeRestClient:
@@ -230,7 +508,7 @@ async def test_compute_prs_by_trait_top_n_trims_and_ranks(essentials_client, mon
             "interpret": False,
         },
     )
-    report = result.data.reports[0]
+    report = unwrap_job(result.data, TraitPRSReports).reports[0]
     # Opting out of interpretation is flagged, not silent (the message-(6) footgun).
     assert "interpret=True" in report.summary
 
@@ -326,7 +604,7 @@ async def test_compute_prs_by_trait_attaches_performance(essentials_client, monk
         "compute_prs_by_trait",
         {"trait_id": "MONDO_0005148", "samples": [str(vcf)], "interpret": True},
     )
-    report = result.data.reports[0]
+    report = unwrap_job(result.data, TraitPRSReports).reports[0]
     rows = report.rows
 
     assert rows and all(r.auroc_estimate == 0.78 for r in rows)
@@ -446,12 +724,14 @@ async def test_absolute_risk_bundle_requires_score_or_z(extended_client):
 
 async def test_download_sample_genome_unknown_sample_is_recoverable(essentials_client):
     """Bad sample alias returns an OpResult, never a protocol error, with no network."""
+
     result = await essentials_client.call_tool(
         "download_sample_genome", {"sample": "not-a-real-person"}
     )
+    payload = unwrap_job(result.data, OpResult)
 
-    assert result.data.success is False
-    assert "Unknown sample" in result.data.message
+    assert payload.success is False
+    assert "Unknown sample" in payload.message
 
 
 # --- F25: download_sample_genome is idempotent (no re-download when cached) ---
@@ -530,32 +810,39 @@ async def test_download_sample_genome_idempotent(tmp_path, monkeypatch):
     counter = {"downloads": 0}
     monkeypatch.setattr(httpx, "AsyncClient", _fake_async_client_factory(counter))
 
-    settings = Settings(cache_dir=str(tmp_path))
+    settings = Settings(cache_dir=str(tmp_path), isolate_native_scoring=False)
     server = build_server(mode="essentials", settings=settings)
     # auto_normalize defaults to True; pin it off here to isolate download idempotency
     # (the fake VCF bytes aren't a real VCF, so normalization isn't under test).
     base = {"sample": "anton", "auto_normalize": False}
+
     async with Client(transport=server) as client:
-        first = (await client.call_tool("download_sample_genome", base)).data
+        first = unwrap_job((await client.call_tool("download_sample_genome", base)).data, OpResult)
         assert first.success is True
+        assert first.data is not None
         assert first.data["reused_cache"] is False
         assert first.data["downloaded_bytes"] == len(_FAKE_VCF_BYTES)
         assert counter["downloads"] == 1
 
-        second = (await client.call_tool("download_sample_genome", base)).data
+        second = unwrap_job((await client.call_tool("download_sample_genome", base)).data, OpResult)
         assert second.success is True
+        assert second.data is not None
         assert second.data["reused_cache"] is True
         assert second.data["downloaded_bytes"] == 0
         assert second.data["bytes"] == len(_FAKE_VCF_BYTES)
         # No second stream — the big download was skipped.
         assert counter["downloads"] == 1
 
-        forced = (
-            await client.call_tool(
-                "download_sample_genome",
-                {**base, "force": True},
-            )
-        ).data
+        forced = unwrap_job(
+            (
+                await client.call_tool(
+                    "download_sample_genome",
+                    {**base, "force": True},
+                )
+            ).data,
+            OpResult,
+        )
+        assert forced.data is not None
         assert forced.data["reused_cache"] is False
         assert counter["downloads"] == 2
 
@@ -582,12 +869,16 @@ async def test_download_sample_genome_auto_normalizes_by_default(tmp_path, monke
     monkeypatch.setattr(jn, "normalize_vcf", _fake_normalize)
     monkeypatch.setattr(compute_mod, "_count_rows", lambda p: 7)
 
-    settings = Settings(cache_dir=str(tmp_path))
+    settings = Settings(cache_dir=str(tmp_path), isolate_native_scoring=False)
     server = build_server(mode="essentials", settings=settings)
     async with Client(transport=server) as client:
         # No auto_normalize passed -> default True -> one-call compute-ready Parquet.
-        res = (await client.call_tool("download_sample_genome", {"sample": "anton"})).data
+        res = unwrap_job(
+            (await client.call_tool("download_sample_genome", {"sample": "anton"})).data,
+            OpResult,
+        )
         assert res.success is True
+        assert res.data is not None
         assert res.data["normalized_path"].endswith("antonkulaga.parquet")
         assert res.data["n_variants"] == 7
 
@@ -610,7 +901,9 @@ async def test_normalize_vcf_idempotent(tmp_path, monkeypatch):
     vcf.write_bytes(b"##fileformat=VCFv4.2\n")
     norm_dir = tmp_path / "normalized"
     norm_dir.mkdir()
-    (norm_dir / "antonkulaga.parquet").write_bytes(b"cached parquet")
+    import polars as pl
+
+    pl.DataFrame({"chrom": ["1"], "pos": [1]}).write_parquet(norm_dir / "antonkulaga.parquet")
 
     calls = {"normalize": 0}
 
@@ -624,28 +917,109 @@ async def test_normalize_vcf_idempotent(tmp_path, monkeypatch):
     monkeypatch.setattr(jn, "normalize_vcf", _fake_normalize)
     monkeypatch.setattr(compute_mod, "_count_rows", lambda p: 42)
 
-    settings = Settings(cache_dir=str(tmp_path))
+    settings = Settings(cache_dir=str(tmp_path), isolate_native_scoring=False)
     server = build_server(mode="essentials", settings=settings)
+
     async with Client(transport=server) as client:
         # Cache hit — no re-normalization.
-        first = (await client.call_tool("normalize_vcf", {"vcf_path": str(vcf)})).data
+        first = unwrap_job(
+            (await client.call_tool("normalize_vcf", {"vcf_path": str(vcf)})).data,
+            NormalizeResult,
+        )
         assert first.reused_cache is True
         assert first.n_variants == 42
         assert calls["normalize"] == 0
 
         # force=True re-normalizes.
-        forced = (
-            await client.call_tool("normalize_vcf", {"vcf_path": str(vcf), "force": True})
-        ).data
+        forced = unwrap_job(
+            (await client.call_tool("normalize_vcf", {"vcf_path": str(vcf), "force": True})).data,
+            NormalizeResult,
+        )
         assert forced.reused_cache is False
         assert calls["normalize"] == 1
 
         # Custom filters bypass the cache (cached Parquet may not reflect them).
-        filtered = (
-            await client.call_tool("normalize_vcf", {"vcf_path": str(vcf), "min_depth": 10})
-        ).data
+        filtered = unwrap_job(
+            (await client.call_tool("normalize_vcf", {"vcf_path": str(vcf), "min_depth": 10})).data,
+            NormalizeResult,
+        )
         assert filtered.reused_cache is False
         assert calls["normalize"] == 2
+
+
+def test_normalized_cache_paths_do_not_collide_for_same_vcf_basename(tmp_path):
+    """Two unrelated mom.vcf files must never share a normalized cache entry."""
+    from just_prs_mcp.settings import Settings
+    from just_prs_mcp.tools.compute import normalized_cache_path
+
+    first = tmp_path / "family-a" / "mom.vcf"
+    second = tmp_path / "family-b" / "mom.vcf"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    first.write_text("##fileformat=VCFv4.2\n")
+    second.write_text("##fileformat=VCFv4.2\n")
+    settings = Settings(
+        cache_dir=str(tmp_path / "cache"),
+        isolate_native_scoring=False,
+    )
+
+    first_cache = normalized_cache_path(settings, first)
+    second_cache = normalized_cache_path(settings, second)
+
+    assert first_cache != second_cache
+    assert first_cache.name.startswith("mom-")
+    assert second_cache.name.startswith("mom-")
+
+
+async def test_batch_cache_is_prepared_once_without_separate_tool_call(tmp_path, monkeypatch):
+    """Multi-score paths transparently create, then reuse, one normalized Parquet."""
+    import just_prs.normalize as normalize_mod
+    import polars as pl
+
+    from just_prs_mcp.settings import Settings
+    from just_prs_mcp.tools.compute import _ensure_normalized_cache
+
+    source = tmp_path / "family" / "person.vcf"
+    source.parent.mkdir()
+    source.write_text("##fileformat=VCFv4.2\n")
+    calls = 0
+
+    def _fake_normalize(src, out, config=None):
+        nonlocal calls
+        calls += 1
+        pl.DataFrame(
+            {
+                "chrom": ["1"],
+                "pos": [1],
+                "ref": ["A"],
+                "alt": ["G"],
+                "GT": ["0/1"],
+            }
+        ).write_parquet(out)
+        return Path(out)
+
+    monkeypatch.setattr(normalize_mod, "normalize_vcf", _fake_normalize)
+    settings = Settings(
+        cache_dir=str(tmp_path / "cache"),
+        isolate_native_scoring=False,
+    )
+    context = _HeartbeatContext()
+
+    first, first_reused = await _ensure_normalized_cache(
+        settings,
+        source,
+        context,  # type: ignore[arg-type]
+    )
+    second, second_reused = await _ensure_normalized_cache(
+        settings,
+        source,
+        context,  # type: ignore[arg-type]
+    )
+
+    assert first == second
+    assert first.is_file()
+    assert first_reused is False and second_reused is True
+    assert calls == 1
 
 
 class FakePrevalenceCatalog:
@@ -823,6 +1197,13 @@ class FakeCuratedCatalog:
     _HAS_PERF = {"PGS000001", "PGS000002", "PGS000004"}
     _COV = {"PGS000001": 0.85, "PGS000002": 0.95, "PGS000003": 0.85, "PGS000004": 0.60}
 
+    def infer_ancestry(self, **kwargs):
+        class _Inference:
+            superpopulation = "EUR"
+            confidence = 0.95
+
+        return _Inference()
+
     def score_info_row(self, pgs_id: str):
         row = self._META.get(pgs_id)
         return {"pgs_id": pgs_id, **row} if row else None
@@ -894,7 +1275,7 @@ class FakeCuratedCatalog:
 async def test_compute_prs_by_trait_profile_all_populates_columns(
     essentials_client, monkeypatch, tmp_path
 ):
-    """F21: profile='all' returns every score and joins the new catalog columns."""
+    """F21: default profile='all' returns every score and joins the new catalog columns."""
     from just_prs_mcp import client as mcp_client
 
     monkeypatch.setattr(mcp_client, "make_rest_client", FakeCuratedRest)
@@ -905,9 +1286,9 @@ async def test_compute_prs_by_trait_profile_all_populates_columns(
 
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
-        {"trait_id": "MONDO_0005393", "samples": [str(vcf)], "interpret": True, "profile": "all"},
+        {"trait_id": "MONDO_0005393", "samples": [str(vcf)], "interpret": True},
     )
-    report = result.data.reports[0]
+    report = unwrap_job(result.data, TraitPRSReports).reports[0]
 
     assert report.profile == "all"
     assert report.n_scored == 4 and report.n_returned == 4 and report.n_filtered == 0
@@ -932,9 +1313,14 @@ async def test_compute_prs_by_trait_curated_applies_criteria(
 
     result = await essentials_client.call_tool(
         "compute_prs_by_trait",
-        {"trait_id": "MONDO_0005393", "samples": [str(vcf)], "interpret": True},
+        {
+            "trait_id": "MONDO_0005393",
+            "samples": [str(vcf)],
+            "interpret": True,
+            "profile": "curated",
+        },
     )
-    report = result.data.reports[0]
+    report = unwrap_job(result.data, TraitPRSReports).reports[0]
 
     # Trait-level counts still reflect all four computed scores.
     assert report.profile == "curated"
@@ -967,7 +1353,7 @@ async def test_compute_prs_by_trait_raw_knobs_set_needs_extended(
             "min_auroc": 0.5,
         },
     )
-    report = result.data.reports[0]
+    report = unwrap_job(result.data, TraitPRSReports).reports[0]
 
     assert report.needs_extended is True
     assert report.needs_extended_hint and "extended" in report.needs_extended_hint
@@ -985,17 +1371,20 @@ async def test_plot_trait_panel_writes_just_prs_html(essentials_client, monkeypa
     vcf = tmp_path / "sample.vcf"
     vcf.write_text("##fileformat=VCFv4.2\n")
 
-    batch = (
-        await essentials_client.call_tool(
-            "compute_prs_by_trait",
-            {
-                "trait_id": "MONDO_0005393",
-                "samples": [str(vcf)],
-                "interpret": True,
-                "profile": "all",
-            },
-        )
-    ).data
+    batch = unwrap_job(
+        (
+            await essentials_client.call_tool(
+                "compute_prs_by_trait",
+                {
+                    "trait_id": "MONDO_0005393",
+                    "samples": [str(vcf)],
+                    "interpret": True,
+                    "profile": "all",
+                },
+            )
+        ).data,
+        TraitPRSReports,
+    )
     assert batch.result_paths and batch.n_samples == 1
     assert batch.html_path
     compute_html = Path(batch.html_path)
@@ -1017,6 +1406,124 @@ async def test_plot_trait_panel_writes_just_prs_html(essentials_client, monkeypa
     assert "vega" in text.lower() or "Vega" in text
 
 
+async def test_compute_prs_by_trait_auto_ancestry_writes_html(
+    essentials_client, monkeypatch, tmp_path
+):
+    """The literal 'auto' must resolve before plotting and never reach just-prs viz."""
+    from just_prs_mcp import client as mcp_client
+
+    monkeypatch.setattr(mcp_client, "make_rest_client", FakeCuratedRest)
+    monkeypatch.setattr(mcp_client, "make_catalog", lambda settings: FakeCuratedCatalog())
+
+    vcf = tmp_path / "sample.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n")
+    batch = unwrap_job(
+        (
+            await essentials_client.call_tool(
+                "compute_prs_by_trait",
+                {
+                    "trait_id": "MONDO_0005393",
+                    "samples": [str(vcf)],
+                    "interpret": True,
+                    "profile": "all",
+                    "superpopulation": "auto",
+                    "reference_restoration": "off",
+                },
+            )
+        ).data,
+        TraitPRSReports,
+    )
+
+    assert batch.reports[0].superpopulation == "EUR"
+    assert batch.html_error is None
+    assert batch.html_path and Path(batch.html_path).is_file()
+    assert batch.html_link == Path(batch.html_path).resolve().as_uri()
+
+
+async def test_compute_prs_by_trait_html_failure_preserves_scores(
+    essentials_client, monkeypatch, tmp_path
+):
+    """Optional visualization failures must not discard a successful trait analysis."""
+    from just_prs_mcp import client as mcp_client
+    from just_prs_mcp.tools import compute as compute_mod
+
+    monkeypatch.setattr(mcp_client, "make_rest_client", FakeCuratedRest)
+    monkeypatch.setattr(mcp_client, "make_catalog", lambda settings: FakeCuratedCatalog())
+
+    def _broken_html(*args, **kwargs):
+        raise ValueError("one quarantined PGS has no plot distribution")
+
+    monkeypatch.setattr(compute_mod, "_write_trait_html", _broken_html)
+    vcf = tmp_path / "sample.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n")
+    batch = unwrap_job(
+        (
+            await essentials_client.call_tool(
+                "compute_prs_by_trait",
+                {
+                    "trait_id": "MONDO_0005393",
+                    "samples": [str(vcf)],
+                    "interpret": True,
+                    "profile": "all",
+                    "reference_restoration": "off",
+                },
+            )
+        ).data,
+        TraitPRSReports,
+    )
+
+    assert batch.reports[0].n_scored == 4
+    assert batch.result_paths and all(Path(path).is_file() for path in batch.result_paths)
+    assert batch.html_path is None and batch.html_link is None
+    assert "quarantined PGS" in (batch.html_error or "")
+    assert "scores and JSON reports succeeded" in batch.summary
+
+
+async def test_compute_prs_by_trait_isolates_one_interpretation_failure(
+    essentials_client, monkeypatch, tmp_path
+):
+    """One malformed PGS interpretation keeps its raw score and the other model results."""
+    from just_prs_mcp import client as mcp_client
+    from just_prs_mcp.tools import compute as compute_mod
+
+    monkeypatch.setattr(mcp_client, "make_rest_client", FakeCuratedRest)
+    monkeypatch.setattr(mcp_client, "make_catalog", lambda settings: FakeCuratedCatalog())
+    original = compute_mod._trait_score_row
+
+    def _flaky_row(*args, **kwargs):
+        result = kwargs["result"]
+        if result.pgs_id == "PGS000002" and kwargs["interpret"]:
+            raise ValueError("bad percentile metadata")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(compute_mod, "_trait_score_row", _flaky_row)
+    vcf = tmp_path / "sample.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n")
+    batch = unwrap_job(
+        (
+            await essentials_client.call_tool(
+                "compute_prs_by_trait",
+                {
+                    "trait_id": "MONDO_0005393",
+                    "samples": [str(vcf)],
+                    "interpret": True,
+                    "profile": "all",
+                    "reference_restoration": "off",
+                },
+            )
+        ).data,
+        TraitPRSReports,
+    )
+
+    rows = {row.pgs_id: row for row in batch.reports[0].rows}
+    assert batch.reports[0].n_scored == 4
+    assert rows["PGS000002"].status == "scored"
+    assert rows["PGS000002"].score == 1.0
+    assert rows["PGS000002"].percentile is None
+    assert "raw PRS retained" in (rows["PGS000002"].error or "")
+    assert rows["PGS000001"].percentile == 82.0
+
+
 async def test_compute_prs_by_trait_scores_every_sample(essentials_client, monkeypatch, tmp_path):
     """samples is always a list — two genomes yield two saved reports."""
     from just_prs_mcp import client as mcp_client
@@ -1029,17 +1536,20 @@ async def test_compute_prs_by_trait_scores_every_sample(essentials_client, monke
     anton.write_text("##fileformat=VCFv4.2\n")
     livia.write_text("##fileformat=VCFv4.2\n")
 
-    batch = (
-        await essentials_client.call_tool(
-            "compute_prs_by_trait",
-            {
-                "trait_id": "MONDO_0005393",
-                "samples": [f"Anton={anton}", f"Livia={livia}"],
-                "interpret": True,
-                "profile": "all",
-            },
-        )
-    ).data
+    batch = unwrap_job(
+        (
+            await essentials_client.call_tool(
+                "compute_prs_by_trait",
+                {
+                    "trait_id": "MONDO_0005393",
+                    "samples": [f"Anton={anton}", f"Livia={livia}"],
+                    "interpret": True,
+                    "profile": "all",
+                },
+            )
+        ).data,
+        TraitPRSReports,
+    )
 
     assert batch.n_samples == 2
     assert batch.sample_labels == ["Anton", "Livia"]

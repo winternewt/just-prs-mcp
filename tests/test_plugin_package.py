@@ -49,7 +49,7 @@ def test_codex_plugin_points_to_reusable_components() -> None:
     )
 
     assert manifest["name"] == "just-prs"
-    assert manifest["version"] == "0.4.0"
+    assert manifest["version"] == "0.5.0"
     assert (source_dir / manifest["skills"].removeprefix("./")).is_dir()
     assert mcp_config["mcp_servers"]["just-prs"] == {
         "command": "uvx",

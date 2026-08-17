@@ -7,7 +7,8 @@ install with ``uv sync --extra reference``); when it is missing, scoring tools
 raise a ``ToolError`` with the install hint. Panel download and ``.pvar``/``.psam``
 inspection do not need pgenlib.
 
-All are registered only in ``extended`` mode and long ops run as background tasks.
+All are registered only in ``extended`` mode. Long ops are ordinary blocking
+``tools/call`` invocations.
 """
 
 from __future__ import annotations
@@ -95,7 +96,6 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
     """Register the extended-only reference-panel / pgen tools."""
 
     @mcp.tool(
-        task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(
             title="Download reference panel",
@@ -106,7 +106,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
     async def download_reference_panel(
         ctx: Context, panel: str | None = None, overwrite: bool = False
     ) -> OpResult:
-        """Download and extract a population reference panel (background task).
+        """Download and extract a population reference panel.
 
         Panels: '1000g' (default) or 'hgdp_1kg'. Large (~7-15 GB) one-time download
         used by ``reference_score`` / ``reference_score_batch``.
@@ -130,7 +130,6 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         )
 
     @mcp.tool(
-        task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(title="Reference score", openWorldHint=True, **_READ_ONLY),
     )
@@ -140,7 +139,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         panel: str | None = None,
         genome_build: str | None = None,
     ) -> ReferenceScoreSummary:
-        """Score one PGS against a downloaded reference panel (background task).
+        """Score one PGS against a downloaded reference panel.
 
         Returns per-superpopulation distribution statistics (mean/std/quantiles).
         The panel must already be present (see ``download_reference_panel``).
@@ -168,7 +167,6 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         )
 
     @mcp.tool(
-        task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(
             title="Reference score (batch)",
@@ -183,7 +181,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         panel: str | None = None,
         genome_build: str | None = None,
     ) -> BatchScoringSummary:
-        """Score many PGS IDs against a reference panel to build distributions (background task).
+        """Score many PGS IDs against a reference panel to build distributions.
 
         Omit ``pgs_ids`` to score the entire catalog (very long — hours). ``limit``
         caps the number scored (0 = no limit). Per-ID errors are tracked, not fatal.
@@ -263,7 +261,6 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         return df.head(limit).to_dicts() if limit and limit > 0 else df.to_dicts()
 
     @mcp.tool(
-        task=True,
         tags={"extended", "reference"},
         annotations=ToolAnnotations(
             title="Score against .pgen dir",
@@ -277,7 +274,7 @@ def register_reference(mcp: FastMCP, settings: Settings) -> None:
         ctx: Context,
         genome_build: str | None = None,
     ) -> ReferenceScoreSummary:
-        """Score a PGS against any ``.pgen``/``.pvar.zst``/``.psam`` directory (background task).
+        """Score a PGS against any ``.pgen``/``.pvar.zst``/``.psam`` directory.
 
         Returns per-superpopulation distribution statistics. Needs ``pgenlib``.
         """

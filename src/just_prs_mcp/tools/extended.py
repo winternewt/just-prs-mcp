@@ -2,9 +2,9 @@
 
 Consumer-array normalization, scoring-file and bulk catalog downloads, the
 HuggingFace catalog upload, prevalence-prior inspection, and multi-method
-absolute risk. Long-running operations run as background tasks; download/upload
-tools return a typed ``OpResult`` so partial-success and missing-credential
-states are data, not exceptions.
+absolute risk. Long-running operations are ordinary blocking tools/call
+invocations; download/upload tools return a typed ``OpResult`` so
+partial-success and missing-credential states are data, not exceptions.
 
 Opt in via ``PRS_MCP_MODE=extended`` / ``--mode extended``.
 """
@@ -75,7 +75,6 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
     """Register the extended-only tools."""
 
     @mcp.tool(
-        task=True,
         tags={"extended"},
         annotations=ToolAnnotations(title="Normalize array", **_LOCAL_WRITE),
     )
@@ -86,7 +85,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         genome_build: str = "GRCh37",
         array_format: str | None = None,
     ) -> NormalizeResult:
-        """Normalize a 23andMe / AncestryDNA raw file to a genotype Parquet (background task).
+        """Normalize a 23andMe / AncestryDNA raw file to a genotype Parquet.
 
         Output schema matches ``normalize_vcf`` so it is a drop-in genotype source
         for ``compute_prs`` / ``compute_prs_batch``. Genome build defaults to
@@ -162,7 +161,6 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
             raise ToolError(f"Failed to list PGS IDs: {exc}") from exc
 
     @mcp.tool(
-        task=True,
         tags={"extended"},
         annotations=ToolAnnotations(
             title="Download all metadata",
@@ -175,7 +173,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         output_dir: str | None = None,
         overwrite: bool = False,
     ) -> OpResult:
-        """Download all PGS Catalog metadata sheets as Parquet (background task)."""
+        """Download all PGS Catalog metadata sheets as Parquet."""
         from just_prs.ftp import download_all_metadata as _download_meta
 
         out = (
@@ -196,7 +194,6 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         )
 
     @mcp.tool(
-        task=True,
         tags={"extended"},
         annotations=ToolAnnotations(
             title="Bulk download scores",
@@ -211,7 +208,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         ids: list[str] | None = None,
         overwrite: bool = False,
     ) -> OpResult:
-        """Download many (or all ~5,000+) PGS scoring files as Parquet (background task).
+        """Download many (or all ~5,000+) PGS scoring files as Parquet.
 
         Omit ``ids`` to fetch the entire catalog — this is a long, network-bound
         operation. Returns the count and output directory.
@@ -359,7 +356,6 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
             raise ToolError(f"Absolute-risk bundle failed for {pgs_id}: {exc}") from exc
 
     @mcp.tool(
-        task=True,
         tags={"extended"},
         annotations=ToolAnnotations(
             title="Push catalog to HuggingFace",
@@ -370,7 +366,7 @@ def register_extended(mcp: FastMCP, settings: Settings) -> None:
         ),
     )
     async def push_catalog_to_hf(ctx: Context, repo_id: str | None = None) -> OpResult:
-        """Upload cleaned metadata + scoring parquets to a HuggingFace dataset (background task).
+        """Upload cleaned metadata + scoring parquets to a HuggingFace dataset.
 
         Requires a token: set ``PRS_MCP_HF_TOKEN`` or the native ``HF_TOKEN`` env
         var. A maintainer operation — defaults to the just-dna-seq/pgs-catalog repo.

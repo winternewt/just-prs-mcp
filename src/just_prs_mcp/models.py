@@ -12,6 +12,8 @@ fixed schema for MCP.
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 # Re-exported just-prs models — used directly as tool return types.
 from just_prs.models import (  # noqa: F401
     AbsoluteRisk,
@@ -22,6 +24,52 @@ from just_prs.models import (  # noqa: F401
     TraitInfo,
 )
 from pydantic import BaseModel, Field
+
+
+class PRSJob(BaseModel):
+    """A long compute/download job that Cursor can poll without blocking tools/call."""
+
+    job_id: str = Field(description="Pass this to prs_job_status until status is done or failed.")
+    tool: str = Field(description="Tool that created the job.")
+    status: Literal["queued", "running", "done", "failed"] = Field(
+        description="queued/running: call prs_job_status. done: read result and html_link. "
+        "failed: read error. Do not start a second identical compute while queued/running."
+    )
+    message: str = Field(description="Latest progress line.")
+    created_at: str = Field(description="UTC timestamp when the job was created.")
+    progress: float | None = Field(default=None, description="Completed work units, when known.")
+    progress_total: float | None = Field(default=None, description="Total work units, when known.")
+    html_link: str | None = Field(
+        default=None,
+        description="PRIMARY REPORT DELIVERY TARGET. When set, put this exact value "
+        "in the user reply as a markdown link and explicitly tell the user to open "
+        "the interactive report. It is an HTTP URL when available and a file:// URI "
+        "for local stdio. Never omit, fetch, or paste the HTML.",
+    )
+    html_error: str | None = Field(
+        default=None,
+        description="Optional HTML-generation error. Scores remain valid when this is set.",
+    )
+    error: str | None = Field(default=None, description="Failure message when status is failed.")
+    result: Any = Field(
+        default=None,
+        description="When status is done: the original tool payload (TraitPRSReports, "
+        "NormalizeResult, OpResult, or a list of PRSResult). Read html_link / "
+        "result_paths from this object.",
+    )
+    poll_with: str = Field(
+        default="prs_job_status",
+        description="Poll this tool with job_id. Optional wait_seconds keeps one poll "
+        "under typical client timeouts (try 25).",
+    )
+
+
+class PRSJobList(BaseModel):
+    """In-flight and recent jobs on this server process."""
+
+    jobs: list[PRSJob] = Field(
+        description="Newest jobs last. result is omitted to keep this small."
+    )
 
 
 class OpResult(BaseModel):
@@ -306,9 +354,9 @@ class TraitPRSReport(BaseModel):
         "(trait-level counts still reflect all scores).",
     )
     profile: str = Field(
-        default="curated",
-        description="Curation profile applied: 'curated' (criteria-filtered shortlist) or "
-        "'all' (every associated score).",
+        default="all",
+        description="Curation profile applied: 'all' (every associated score, default) or "
+        "'curated' (criteria-filtered shortlist).",
     )
     n_filtered: int = Field(
         default=0,
@@ -338,6 +386,12 @@ class TraitPRSReport(BaseModel):
         default=None,
         description="Label identifying which genome was scored (e.g. 'anton', 'livia', or a "
         "filename stem). Set automatically when the result is saved to disk.",
+    )
+    superpopulation: str | None = Field(
+        default=None,
+        description="Resolved 1000G superpopulation actually used for this genome's "
+        "percentiles. When the request used 'auto', this is the inferred value rather "
+        "than the literal word 'auto'.",
     )
     result_path: str | None = Field(
         default=None,
@@ -376,6 +430,19 @@ class TraitPRSReports(BaseModel):
         "Do not fetch or paste the HTML. Present on Streamable HTTP / SSE with "
         "no extra config.",
     )
+    html_link: str | None = Field(
+        default=None,
+        description="PRIMARY REPORT DELIVERY TARGET. When set, put this exact value "
+        "in the user reply as a markdown link and explicitly tell the user to open "
+        "the interactive report. It is an HTTP URL when available and a file:// URI "
+        "for local stdio. Never omit, fetch, or paste the HTML.",
+    )
+    html_error: str | None = Field(
+        default=None,
+        description="Optional HTML-generation error. Scores and saved JSON reports "
+        "remain valid when this is set; never discard the trait analysis because "
+        "the optional visualization failed.",
+    )
     reports: list[TraitPRSReport] = Field(description="Per-genome trait reports, same order.")
     prompt: str | None = Field(
         default=None,
@@ -389,8 +456,8 @@ class TraitPanelPlot(BaseModel):
     """A just-prs trait HTML report written to disk.
 
     Same standalone page as ``prs plot trait -o *.html`` / the UI trait panel:
-    Vega-Lite bell curve, median cards, model table, Ask-AI buttons. Prefer
-    ``html_url`` (HTTP) over ``html_path`` (stdio). Never paste the HTML.
+    Vega-Lite bell curve, median cards, model table, Ask-AI buttons. Deliver
+    ``html_link`` to the user. Never paste the HTML.
     """
 
     trait_id: str = Field(description="Trait ontology ID plotted.")
@@ -406,6 +473,12 @@ class TraitPanelPlot(BaseModel):
         "FastMCP HTTP origin (``/reports/<file>``). Put this exact URL in your "
         "reply as a markdown link and tell the user to open it. Do not skip it. "
         "Do not fetch or paste the HTML.",
+    )
+    html_link: str = Field(
+        description="PRIMARY REPORT DELIVERY TARGET. Put this exact value in the "
+        "user reply as a markdown link and explicitly tell the user to open the "
+        "interactive report. It is an HTTP URL when available and a file:// URI "
+        "for local stdio. Never omit, fetch, or paste the HTML."
     )
     n_markers: int = Field(description="Number of scored models with a percentile on the chart.")
     n_samples: int = Field(

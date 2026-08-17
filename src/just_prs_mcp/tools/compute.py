@@ -1,10 +1,11 @@
 """ESSENTIALS — PRS computation and analysis tools.
 
-The core workflow: normalize each VCF to Parquet, score one genome (or several
-via ``compute_prs_by_trait(..., samples=...)``), then interpret — percentile,
+The core workflow accepts a raw VCF directly: score one genome (or several via
+``compute_prs_by_trait(..., samples=...)``), then interpret — percentile,
 absolute risk, quality, and (for 2+ genomes) ``compare_genomes`` /
-``build_prs_prompt``. Computation tools take **local file paths** on the
-server's filesystem (VCF / normalized Parquet); the analysis tools
+``build_prs_prompt``. ``normalize_vcf`` is optional preprocessing for repeated
+reuse, not a required separate step. Computation tools take **local file paths**
+on the server's filesystem (VCF / normalized Parquet); the analysis tools
 (``percentile``, ``absolute_risk``, ``assess_quality``) need no files.
 
 Bad/missing input paths raise ``ToolError`` (the template's sanctioned channel
@@ -13,16 +14,20 @@ for malformed input); everything else returns a typed model.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
+from anyio import create_task_group, sleep
 from anyio.to_thread import run_sync
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from just_prs_mcp import client
+from just_prs_mcp.jobs import JobStore
 from just_prs_mcp.logging_setup import get_logger
 from just_prs_mcp.models import (
     AbsoluteRisk,
@@ -33,6 +38,8 @@ from just_prs_mcp.models import (
     NormalizeResult,
     OpResult,
     PercentileResult,
+    PRSJob,
+    PRSJobList,
     PRSPrompt,
     PRSResult,
     QualityAssessment,
@@ -43,9 +50,19 @@ from just_prs_mcp.models import (
     TraitScoreRow,
     VcfMetaInfo,
 )
+from just_prs_mcp.native_worker import (
+    DEFAULT_HEARTBEAT_SECONDS,
+    NativeWorkerError,
+    WorkerKind,
+    dump_restoration,
+    log_native_worker_error,
+    run_native_workload,
+)
 from just_prs_mcp.settings import Settings
 
 log = get_logger()
+
+_HEARTBEAT_SECONDS = DEFAULT_HEARTBEAT_SECONDS
 
 _CACHE_ONLY = {
     "readOnlyHint": True,
@@ -60,12 +77,27 @@ _LOCAL_WRITE = {
 
 # Shown in tool descriptions so hosts/LLMs cannot "forget" the HTML report.
 _HTML_REPORT_DELIVERY = (
-    "REQUIRED: if the result includes html_url, your reply MUST quote that exact "
-    "URL as a markdown link (for example [Trait HTML report](<html_url>)) and "
-    "tell the user to open it in a browser. Do not skip the link. Do not say "
-    "the report was saved without giving the URL. Do not fetch or paste the "
-    "HTML. If html_url is absent and html_path is set (stdio), tell the user to "
-    "open that file."
+    "REQUIRED REPORT DELIVERY: when html_link is set, your reply MUST include it "
+    "as a markdown link (for example [Open the interactive trait report](<html_link>)) "
+    "and explicitly tell the user to open it. This is the primary user-facing "
+    "result, not an implementation detail. Do not skip the link, merely say the "
+    "report was saved, fetch it, or paste the HTML. html_link is an HTTP URL when "
+    "available and a file:// URI on local stdio."
+)
+_DIRECT_VCF_INPUT = (
+    "Pass a raw .vcf/.vcf.gz path directly. Do NOT call normalize_vcf first as a "
+    "prerequisite: multi-score tools transparently create or reuse a safe normalized "
+    "cache, and single-score tools read the VCF directly. normalize_vcf is only an "
+    "optional explicit step for custom filters. If list_genomes already shows a "
+    "normalized Parquet, it can be passed directly."
+)
+_LONG_TASK_RETRY = (
+    "This tool returns a PRSJob immediately. If status is queued or running, "
+    "call prs_job_status(job_id, wait_seconds=25) until done or failed. Do not "
+    "start a second identical compute — the server reuses the in-flight job. "
+    "When done, html_link and result (TraitPRSReports) are on the job. Native "
+    "multi-score work is isolated in a child process so a DuckDB/Polars crash "
+    "fails the batch without killing the MCP transport."
 )
 
 
@@ -100,6 +132,179 @@ _PROMPT_KINDS = ("score", "trait_summary", "trait_results")
 _PROMPT_ASSISTANTS = ("claude", "chatgpt", "perplexity", "grok", "other")
 _MODEL_SCOPES = ("usable", "all", "high_quality", "high_moderate")
 _SUPERPOPS = ("AFR", "AMR", "EAS", "EUR", "SAS")
+
+
+async def _run_sync_with_heartbeat[T](
+    func: Callable[[], T],
+    *,
+    ctx: Context,
+    message: str,
+    interval: float = _HEARTBEAT_SECONDS,
+) -> T:
+    """Run blocking work while keeping MCP clients' idle timers alive."""
+    results: list[T] = []
+    errors: list[BaseException] = []
+
+    async with create_task_group() as task_group:
+
+        async def worker() -> None:
+            try:
+                results.append(await run_sync(func))
+            except BaseException as exc:  # preserve the worker's original exception
+                errors.append(exc)
+            finally:
+                task_group.cancel_scope.cancel()
+
+        async def heartbeat() -> None:
+            while True:
+                await sleep(interval)
+                await ctx.info(message)
+
+        task_group.start_soon(worker)
+        task_group.start_soon(heartbeat)
+
+    if errors:
+        raise errors[0]
+    if not results:
+        raise RuntimeError("Blocking MCP work ended without a result.")
+    return results[0]
+
+
+async def _run_isolated_normalize(
+    source: Path,
+    output: Path,
+    config_values: dict[str, Any] | None,
+    *,
+    ctx: Context,
+    message: str,
+) -> str:
+    """Normalize a VCF in the observable one-shot worker."""
+    return str(
+        await run_native_workload(
+            WorkerKind.NORMALIZE_VCF,
+            {"source": str(source), "output": str(output), "config": config_values},
+            ctx=ctx,
+            message=message,
+        )
+    )
+
+
+def _failed_catalog_batch(pgs_ids: list[str], error: str) -> Any:
+    from just_prs.models import PRSBatchOutcome, PRSBatchResult
+
+    return PRSBatchResult(
+        results=[],
+        outcomes=[
+            PRSBatchOutcome(pgs_id=pgs_id, status="failed", error=error, attempts=1)
+            for pgs_id in pgs_ids
+        ],
+        n_total=len(pgs_ids),
+        n_ok=0,
+        n_failed=len(pgs_ids),
+        failed_ids=list(pgs_ids),
+    )
+
+
+async def _compute_catalog_batch(
+    settings: Settings,
+    *,
+    vcf_path: str,
+    genotypes_path: str | None,
+    pgs_ids: list[str],
+    genome_build: str,
+    genotype_input_mode: str,
+    attach_performance: bool,
+    reference_restoration: Any,
+    ctx: Context,
+    heartbeat_message: str,
+) -> Any:
+    """Compute a catalog batch in-process for tests or isolated in production."""
+    if settings.isolate_native_scoring:
+        from just_prs.models import PRSBatchResult
+
+        try:
+            raw = await run_native_workload(
+                WorkerKind.CATALOG_BATCH,
+                {
+                    "settings": settings.model_dump(mode="json"),
+                    "vcf_path": vcf_path,
+                    "genotypes_path": genotypes_path,
+                    "pgs_ids": pgs_ids,
+                    "genome_build": genome_build,
+                    "genotype_input_mode": genotype_input_mode,
+                    "attach_performance": attach_performance,
+                    "reference_restoration": dump_restoration(reference_restoration),
+                },
+                ctx=ctx,
+                message=heartbeat_message,
+            )
+            return PRSBatchResult.model_validate(raw)
+        except NativeWorkerError as exc:
+            log_native_worker_error(exc)
+            if exc.is_native_crash and len(pgs_ids) > 1:
+                midpoint = len(pgs_ids) // 2
+                await ctx.info(
+                    f"Native scoring worker crashed for a {len(pgs_ids)}-score batch; "
+                    "splitting it to isolate the bad PGS ID(s) without losing the trait analysis"
+                )
+                left = await _compute_catalog_batch(
+                    settings,
+                    vcf_path=vcf_path,
+                    genotypes_path=genotypes_path,
+                    pgs_ids=pgs_ids[:midpoint],
+                    genome_build=genome_build,
+                    genotype_input_mode=genotype_input_mode,
+                    attach_performance=attach_performance,
+                    reference_restoration=reference_restoration,
+                    ctx=ctx,
+                    heartbeat_message=heartbeat_message,
+                )
+                right = await _compute_catalog_batch(
+                    settings,
+                    vcf_path=vcf_path,
+                    genotypes_path=genotypes_path,
+                    pgs_ids=pgs_ids[midpoint:],
+                    genome_build=genome_build,
+                    genotype_input_mode=genotype_input_mode,
+                    attach_performance=attach_performance,
+                    reference_restoration=reference_restoration,
+                    ctx=ctx,
+                    heartbeat_message=heartbeat_message,
+                )
+                return PRSBatchResult(
+                    results=[*left.results, *right.results],
+                    outcomes=[*left.outcomes, *right.outcomes],
+                    n_total=left.n_total + right.n_total,
+                    n_ok=left.n_ok + right.n_ok,
+                    n_failed=left.n_failed + right.n_failed,
+                    failed_ids=[*left.failed_ids, *right.failed_ids],
+                )
+            return _failed_catalog_batch(pgs_ids, str(exc))
+
+    import polars as pl
+
+    genotypes_lf = pl.scan_parquet(genotypes_path) if genotypes_path else None
+
+    def _run_in_process() -> Any:
+        kwargs: dict[str, Any] = {}
+        if settings.duckdb_memory_limit:
+            kwargs["memory_limit"] = settings.duckdb_memory_limit
+        return client.make_catalog(settings).compute_prs_batch(
+            vcf_path=vcf_path,
+            pgs_ids=pgs_ids,
+            genome_build=genome_build,
+            genotype_input_mode=genotype_input_mode,
+            genotypes_lf=genotypes_lf,
+            attach_performance=attach_performance,
+            reference_restoration=reference_restoration,
+            **kwargs,
+        )
+
+    return await _run_sync_with_heartbeat(
+        _run_in_process,
+        ctx=ctx,
+        message=heartbeat_message,
+    )
 
 
 def _require_file(path: str, kind: str) -> Path:
@@ -494,7 +699,10 @@ def _scan_genome_catalog(settings: Settings) -> GenomeCatalog:
         )
     ]
     if not_normalized:
-        parts.append(f"Not yet normalized: {', '.join(not_normalized)} (use normalize_vcf)")
+        parts.append(
+            "Raw VCFs ready for direct scoring; optional reusable Parquet not present for: "
+            f"{', '.join(not_normalized)}"
+        )
 
     return GenomeCatalog(
         cache_dir=str(root),
@@ -689,6 +897,82 @@ def results_dir(settings: Settings) -> Path:
     return path
 
 
+def normalized_cache_path(settings: Settings, vcf_path: str | Path) -> Path:
+    """Return a collision-safe default Parquet path for a source VCF.
+
+    Built-in downloads already live in one unique cache directory and keep their
+    historical basename. Arbitrary local VCFs include a hash of the resolved source
+    path so unrelated ``mom.vcf`` files cannot poison each other's cache entry.
+    """
+    source = Path(vcf_path).expanduser().resolve()
+    root = client.resolved_cache_dir(settings)
+    normalized_dir = root / "normalized"
+    normalized_dir.mkdir(parents=True, exist_ok=True)
+    stem = source.name.split(".")[0]
+    samples_dir = (root / "samples").resolve()
+    if source.parent == samples_dir:
+        return normalized_dir / f"{stem}.parquet"
+    source_key = hashlib.sha256(str(source).encode()).hexdigest()[:12]
+    return normalized_dir / f"{stem}-{source_key}.parquet"
+
+
+def reusable_normalized_cache(settings: Settings, vcf_path: str | Path) -> Path | None:
+    """Return a readable, fresh normalized cache for ``vcf_path``, if one exists."""
+    source = Path(vcf_path).expanduser().resolve()
+    cached = normalized_cache_path(settings, source)
+    return cached if _normalized_cache_is_reusable(source, cached) else None
+
+
+def _normalized_cache_is_reusable(source: Path, cached: Path) -> bool:
+    """Whether ``cached`` is readable and no older than its source VCF."""
+    from just_prs.scoring import parquet_cache_is_readable
+
+    return (
+        parquet_cache_is_readable(cached) and cached.stat().st_mtime_ns >= source.stat().st_mtime_ns
+    )
+
+
+async def _ensure_normalized_cache(
+    settings: Settings,
+    vcf_path: str | Path,
+    ctx: Context,
+) -> tuple[Path, bool]:
+    """Reuse or transparently create the normalized cache for batch scoring."""
+    source = Path(vcf_path).expanduser().resolve()
+    cached = reusable_normalized_cache(settings, source)
+    if cached is not None:
+        await ctx.info(f"Reusing normalized genotype cache {cached.name}")
+        return cached, True
+
+    output = normalized_cache_path(settings, source)
+    await ctx.info(
+        f"Preparing {source.name} once for batch scoring -> {output.name}; "
+        "no separate normalize_vcf tool call is needed"
+    )
+    message = f"{source.name}: still preparing the reusable genotype cache"
+    if settings.isolate_native_scoring:
+        written = await _run_isolated_normalize(
+            source,
+            output,
+            None,
+            ctx=ctx,
+            message=message,
+        )
+    else:
+        from just_prs.normalize import normalize_vcf as _normalize_vcf
+
+        written = await _run_sync_with_heartbeat(
+            lambda: _normalize_vcf(source, output),
+            ctx=ctx,
+            message=message,
+        )
+    written_path = Path(written)
+    if not _normalized_cache_is_reusable(source, written_path):
+        written_path.unlink(missing_ok=True)
+        raise ToolError(f"Normalization did not produce a readable, fresh Parquet for {source}.")
+    return written_path, False
+
+
 def safe_results_html(settings: Settings, filename: str) -> Path | None:
     """Resolve ``filename`` inside the results dir, or None if it is unsafe/missing."""
     if not filename or "/" in filename or "\\" in filename or filename.startswith("."):
@@ -716,6 +1000,11 @@ def report_html_url(settings: Settings, html_path: str | Path) -> str | None:
     if path.suffix.lower() != ".html":
         return None
     return f"{base}/reports/{path.name}"
+
+
+def report_html_link(settings: Settings, html_path: str | Path) -> str:
+    """Return the report's HTTP URL, or a local ``file://`` URI on stdio."""
+    return report_html_url(settings, html_path) or Path(html_path).expanduser().resolve().as_uri()
 
 
 def public_base_url_from_bind(host: str, port: int) -> str:
@@ -775,31 +1064,58 @@ def _write_trait_html(
         raise ToolError("Need at least one trait report to write HTML.")
     sample_names = [report.genome_label or f"sample_{i + 1}" for i, report in enumerate(reports)]
     multi = {
-        name: _score_row_dicts(report) for name, report in zip(sample_names, reports, strict=True)
+        name: [row for row in _score_row_dicts(report) if row.get("percentile") is not None]
+        for name, report in zip(sample_names, reports, strict=True)
     }
-    user_results = next(iter(multi.values()), [])
+    user_results = next((rows for rows in multi.values() if rows), [])
     pgs_ids = list(dict.fromkeys(row["pgs_id"] for rows in multi.values() for row in rows))
     if not pgs_ids:
-        raise ToolError("No scored models to write a trait HTML report.")
+        raise ToolError("No models with an interpretable percentile to write a trait HTML report.")
 
     trait = reports[0].label
+    report_ancestries = [
+        report.superpopulation for report in reports if report.superpopulation in _SUPERPOPS
+    ]
+    requested_ancestry = ancestry.strip().upper()
+    plot_ancestry = (
+        requested_ancestry
+        if requested_ancestry in _SUPERPOPS
+        else next(iter(report_ancestries), "EUR")
+    )
     cached = _local_reference_distributions(settings, panel, pgs_ids)
     if cached is None:
-        dists = _placeholder_distributions(pgs_ids, trait, ancestry)
+        dists = _placeholder_distributions(pgs_ids, trait, plot_ancestry)
         ancestries = None
         default_visible = None
     else:
-        have = set(cached["pgs_id"].unique().to_list())
-        missing = [pgs_id for pgs_id in pgs_ids if pgs_id not in have]
         dists = cached
-        if missing:
+        pops = [pop for pop in _SUPERPOPS if pop in set(cached["superpopulation"].to_list())]
+        visible_pops = list(dict.fromkeys([*report_ancestries, plot_ancestry]))
+        target_pops = pops or visible_pops
+        have_pairs = set(
+            zip(
+                cached["pgs_id"].to_list(),
+                cached["superpopulation"].to_list(),
+                strict=True,
+            )
+        )
+        missing_frames = [
+            _placeholder_distributions(
+                [pgs_id for pgs_id in pgs_ids if (pgs_id, pop) not in have_pairs],
+                trait,
+                pop,
+            )
+            for pop in target_pops
+            if any((pgs_id, pop) not in have_pairs for pgs_id in pgs_ids)
+        ]
+        if missing_frames:
             dists = pl.concat(
-                [cached, _placeholder_distributions(missing, trait, ancestry)],
+                [cached, *missing_frames],
                 how="diagonal_relaxed",
             )
-        pops = set(dists["superpopulation"].unique().to_list())
-        ancestries = [pop for pop in _SUPERPOPS if pop in pops]
-        default_visible = [ancestry] if ancestry in ancestries else ancestries[:1]
+        available_pops = set(dists["superpopulation"].unique().to_list())
+        ancestries = [pop for pop in _SUPERPOPS if pop in available_pops]
+        default_visible = [pop for pop in visible_pops if pop in ancestries] or ancestries[:1]
         if len(ancestries) < 2:
             ancestries = None
             default_visible = None
@@ -808,7 +1124,7 @@ def _write_trait_html(
         trait=trait,
         distributions_df=dists,
         user_results=user_results,
-        ancestry=ancestry,
+        ancestry=plot_ancestry,
         ancestries=ancestries,
         default_visible_ancestries=default_visible,
         multi_user_results=multi if len(multi) > 1 else None,
@@ -827,7 +1143,7 @@ def _write_trait_html(
         output_path,
         trait,
         user_results,
-        ancestry=ancestry,
+        ancestry=plot_ancestry,
         sample_name=sample_names[0] if len(sample_names) == 1 else None,
         multi_user_results=multi if len(multi) > 1 else None,
         model_scope=model_scope,
@@ -889,11 +1205,18 @@ def _resolve_genome_samples(samples: list[str]) -> list[tuple[str, str | None, s
     if not samples:
         raise ToolError("samples must list at least one genome (Label=path or a filesystem path).")
     resolved: list[tuple[str, str | None, str | None]] = []
+    seen_paths: set[Path] = set()
     for token in samples:
         label, path = _parse_sample_token(token)
         if not path.exists():
             raise ToolError(f"Sample file not found: {path}")
-        if path.suffix == ".parquet":
+        canonical = path.resolve()
+        if canonical in seen_paths:
+            raise ToolError(
+                f"Duplicate sample path: {path}. Each genome should appear once in samples."
+            )
+        seen_paths.add(canonical)
+        if path.suffix.lower() == ".parquet":
             resolved.append((label, None, str(path)))
         else:
             resolved.append((label, str(path), None))
@@ -1266,8 +1589,38 @@ def _compare_trait_reports(
     )
 
 
-def register_compute(mcp: FastMCP, settings: Settings) -> None:
+def register_compute(mcp: FastMCP, settings: Settings, jobs: JobStore) -> None:
     """Register the always-on compute + analysis tools, a resource, and a prompt."""
+
+    @mcp.tool(annotations=ToolAnnotations(title="PRS job status", **_CACHE_ONLY))
+    async def prs_job_status(job_id: str, wait_seconds: float = 0) -> PRSJob:
+        """Poll a long scoring/download job started by this server.
+
+        ``compute_prs_by_trait``, ``compute_prs_batch``, ``normalize_vcf``, and
+        ``download_sample_genome`` return a ``PRSJob`` instead of blocking. Call
+        this with that ``job_id``. ``wait_seconds=25`` waits inside one call
+        (safe for Cursor) and returns as soon as the job finishes. When
+        ``status`` is ``done``, read ``html_link`` and ``result``.
+        """
+        if wait_seconds < 0:
+            raise ToolError("wait_seconds must be >= 0.")
+        if wait_seconds > 30:
+            raise ToolError(
+                "wait_seconds must be <= 30 so this poll stays under typical client timeouts."
+            )
+        try:
+            return await jobs.wait(job_id, wait_seconds)
+        except KeyError as exc:
+            raise ToolError(f"Unknown job_id: {job_id}") from exc
+
+    @mcp.tool(annotations=ToolAnnotations(title="List PRS jobs", **_CACHE_ONLY))
+    def list_prs_jobs() -> PRSJobList:
+        """List recent scoring/download jobs on this server process.
+
+        Use after a client timeout to recover the ``job_id`` instead of starting
+        the same compute again.
+        """
+        return jobs.list_jobs()
 
     @mcp.custom_route("/reports/{filename}", methods=["GET"], name="trait_report")
     async def serve_trait_report(request: Any) -> Any:
@@ -1281,12 +1634,10 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         return FileResponse(path, media_type="text/html; charset=utf-8")
 
     @mcp.tool(
-        task=True,
         annotations=ToolAnnotations(title="Normalize VCF", **_LOCAL_WRITE),
     )
     async def normalize_vcf(
         vcf_path: str,
-        ctx: Context,
         output_path: str | None = None,
         pass_filters: list[str] | None = None,
         min_depth: int | None = None,
@@ -1294,8 +1645,14 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         sex: str | None = None,
         genome_build: str | None = None,
         force: bool = False,
-    ) -> NormalizeResult:
-        """Normalize a VCF to a quality-filtered genotype Parquet (background task).
+    ) -> PRSJob:
+        """Normalize a VCF to a quality-filtered genotype Parquet.
+
+        This tool is **optional preprocessing**, not a prerequisite for scoring:
+        ``compute_prs``, ``compute_prs_batch``, and ``compute_prs_by_trait`` accept
+        raw VCF paths directly. Use normalization when you intentionally want a
+        reusable Parquet for many later analyses or custom quality filters. Before
+        normalizing, ``list_genomes`` can show whether a cached Parquet already exists.
 
         Strips the chr prefix, renames id→rsid, computes genotype from GT, applies
         optional quality filters (FILTER allow-list, min DP, min QUAL), and writes
@@ -1311,60 +1668,85 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         always re-run, since the cached Parquet may not reflect them. Pass
         ``force=True`` to re-normalize unconditionally.
 
-        Runs as a real MCP background task, though some clients transparently
-        collapse the task/poll handshake and return the final result inline.
         Normalization is the slow step (seconds to minutes depending on VCF size).
-        The result echoes the effective genome build assumed for downstream PRS
-        scoring; build inference from VCF contigs is deferred to just-prs.
+        Returns a ``PRSJob`` immediately; poll ``prs_job_status`` when status is
+        running. When done, ``result`` is a ``NormalizeResult``.
         """
         from just_prs.normalize import VcfFilterConfig
-        from just_prs.normalize import normalize_vcf as _normalize_vcf
 
         src = _require_file(vcf_path, "VCF")
         b = client.build(settings, genome_build)
         if output_path:
             out = Path(output_path).expanduser()
         else:
-            out_dir = client.resolved_cache_dir(settings) / "normalized"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out = out_dir / (src.name.split(".")[0] + ".parquet")
+            out = normalized_cache_path(settings, src)
 
         config = None
         if any(v is not None for v in (pass_filters, min_depth, min_qual, sex)):
             config = VcfFilterConfig(
                 pass_filters=pass_filters, min_depth=min_depth, min_qual=min_qual, sex=sex
             )
+            if not output_path:
+                config_key = hashlib.sha256(config.model_dump_json().encode()).hexdigest()[:10]
+                out = out.with_name(f"{out.stem}-filtered-{config_key}{out.suffix}")
 
-        # Idempotent cache hit: an existing Parquet is reused unless the caller forced
-        # it or asked for custom filters (which the cached file may not reflect).
-        if out.exists() and not force and config is None:
-            n = await run_sync(lambda: _count_rows(out))
-            log.info("Reused cached Parquet %s (%d variants)", out, n)
+        async def _run(ctx: Any) -> NormalizeResult:
+            if not force and config is None and _normalized_cache_is_reusable(src.resolve(), out):
+                n = await run_sync(lambda: _count_rows(out))
+                log.info("Reused cached Parquet %s (%d variants)", out, n)
+                return NormalizeResult(
+                    output_path=str(out),
+                    n_variants=n,
+                    genome_build=b,
+                    reused_cache=True,
+                    message=(
+                        f"Reused cached Parquet {out} ({n} variants). "
+                        "Pass force=True to re-normalize."
+                    ),
+                )
+
+            await ctx.info(f"Normalizing {src.name} -> {out.name}")
+            await ctx.report_progress(progress=0, total=1)
+            if settings.isolate_native_scoring:
+                result_path = Path(
+                    await _run_isolated_normalize(
+                        src,
+                        out,
+                        config.model_dump(mode="python") if config is not None else None,
+                        ctx=ctx,
+                        message=f"{src.name}: still normalizing in an isolated worker",
+                    )
+                )
+            else:
+                from just_prs.normalize import normalize_vcf as _normalize_vcf
+
+                result_path = await run_sync(lambda: _normalize_vcf(src, out, config=config))
+            n = await run_sync(lambda: _count_rows(result_path))
+            await ctx.report_progress(progress=1, total=1)
+            log.info("Normalized %s (%d variants) -> %s", src.name, n, result_path)
             return NormalizeResult(
-                output_path=str(out),
+                output_path=str(result_path),
                 n_variants=n,
                 genome_build=b,
-                reused_cache=True,
-                message=(
-                    f"Reused cached Parquet {out} ({n} variants). Pass force=True to re-normalize."
-                ),
+                message=f"Normalized {n} variants to {result_path}.",
             )
 
-        await ctx.info(f"Normalizing {src.name} -> {out.name}")
-        await ctx.report_progress(progress=0, total=1)
-        result_path = await run_sync(lambda: _normalize_vcf(src, out, config=config))
-        n = await run_sync(lambda: _count_rows(result_path))
-        await ctx.report_progress(progress=1, total=1)
-        log.info("Normalized %s (%d variants) -> %s", src.name, n, result_path)
-        return NormalizeResult(
-            output_path=str(result_path),
-            n_variants=n,
-            genome_build=b,
-            message=f"Normalized {n} variants to {result_path}.",
+        return await jobs.submit(
+            "normalize_vcf",
+            {
+                "vcf_path": str(src),
+                "output_path": output_path,
+                "pass_filters": pass_filters,
+                "min_depth": min_depth,
+                "min_qual": min_qual,
+                "sex": sex,
+                "genome_build": genome_build,
+                "force": force,
+            },
+            _run,
         )
 
     @mcp.tool(
-        task=True,
         annotations=ToolAnnotations(
             title="Download sample genome",
             openWorldHint=True,
@@ -1372,14 +1754,13 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         ),
     )
     async def download_sample_genome(
-        ctx: Context,
         sample: str = "anton",
         output_dir: str | None = None,
         record_url: str | None = None,
         filename: str | None = None,
         auto_normalize: bool = True,
         force: bool = False,
-    ) -> OpResult:
+    ) -> PRSJob:
         """Download a public sample WGS VCF from Zenodo to try PRS without your own data.
 
         Two whole-genome sequencing (WGS) datasets open-sourced by the
@@ -1417,128 +1798,160 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         hit from a fresh fetch. Pass ``force=True`` to re-download/re-normalize
         regardless.
 
-        Returns an ``OpResult`` whose ``data`` carries the local ``path`` on
-        success. Runs as a background task (files are hundreds of MB).
+        Returns a ``PRSJob`` immediately. When done, ``result`` is an ``OpResult``
+        whose ``data`` carries the local ``path``. Poll ``prs_job_status`` if
+        status is still running — the download is hundreds of MB.
         """
-        import httpx
 
-        try:
-            api_url, label = _zenodo_api_url(sample, record_url)
-        except ToolError as exc:
-            return OpResult(success=False, message=str(exc))
+        async def _run(ctx: Any) -> OpResult:
+            import httpx
 
-        out_dir = (
-            Path(output_dir).expanduser()
-            if output_dir
-            else client.resolved_cache_dir(settings) / "samples"
-        )
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        await ctx.info(f"Resolving {label} on Zenodo ...")
-        try:
-            timeout = httpx.Timeout(60.0, read=300.0)
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
-                meta_resp = await http.get(api_url)
-                meta_resp.raise_for_status()
-                files = meta_resp.json().get("files", [])
-                chosen = _pick_vcf_file(files, filename)
-                if chosen is None:
-                    available = ", ".join(str(f.get("key")) for f in files) or "(none)"
-                    return OpResult(
-                        success=False,
-                        message=(
-                            f"No VCF found in {label}. Available files: {available}. "
-                            "Pass filename= to pick one explicitly."
-                        ),
-                    )
-                download_url = _zenodo_download_url(chosen)
-                if not download_url:
-                    return OpResult(
-                        success=False,
-                        message=f"Could not resolve a download URL for '{chosen.get('key')}'.",
-                    )
-
-                dest = out_dir / str(chosen["key"])
-                total = int(chosen.get("size") or 0)
-                downloaded = 0
-                reused_cache = False
-                if dest.exists() and not force and (total == 0 or dest.stat().st_size == total):
-                    # Idempotent cache hit — don't re-pull hundreds of MB. list_genomes
-                    # already treats this same file as already_downloaded.
-                    reused_cache = True
-                    await ctx.info(
-                        f"{chosen['key']} already cached at {dest} "
-                        f"({dest.stat().st_size / 1e9:.2f} GB) — reusing, skipping download."
-                    )
-                else:
-                    await ctx.info(
-                        f"Downloading {chosen['key']} ({total / 1e9:.2f} GB) from {label} -> {dest}"
-                    )
-                    await ctx.report_progress(progress=0, total=max(1, total))
-                    # Write to a temp file + atomic rename so concurrent fetchers of the
-                    # same sample don't read or race on a half-written VCF.
-                    tmp = dest.with_name(dest.name + ".part")
-                    with tmp.open("wb") as fh:
-                        async with http.stream("GET", download_url) as resp:
-                            resp.raise_for_status()
-                            total = int(resp.headers.get("content-length") or total) or total
-                            async for chunk in resp.aiter_bytes(chunk_size=1 << 20):
-                                fh.write(chunk)
-                                downloaded += len(chunk)
-                                if total:
-                                    await ctx.report_progress(progress=downloaded, total=total)
-                    tmp.replace(dest)
-        except Exception as exc:  # noqa: BLE001 — download outcome is data, not a protocol error
-            return OpResult(success=False, message=f"Sample download failed: {exc}")
-
-        file_bytes = dest.stat().st_size
-        if reused_cache:
-            log.info("Reused cached genome %s (%d bytes) at %s", chosen["key"], file_bytes, dest)
-        else:
-            log.info(
-                "Downloaded sample genome %s (%d bytes) -> %s", chosen["key"], downloaded, dest
-            )
-
-        data: dict = {
-            "path": str(dest),
-            "filename": str(chosen["key"]),
-            "bytes": file_bytes,
-            "downloaded_bytes": downloaded,
-            "reused_cache": reused_cache,
-            "source": label,
-        }
-        verb = "Reused cached" if reused_cache else "Downloaded"
-        msg = f"{verb} {chosen['key']} ({file_bytes / 1e9:.2f} GB) from {label}."
-
-        if auto_normalize:
             try:
-                from just_prs.normalize import normalize_vcf as _normalize_vcf
+                api_url, label = _zenodo_api_url(sample, record_url)
+            except ToolError as exc:
+                return OpResult(success=False, message=str(exc))
 
-                norm_dir = client.resolved_cache_dir(settings) / "normalized"
-                norm_dir.mkdir(parents=True, exist_ok=True)
-                norm_out = norm_dir / (dest.name.split(".")[0] + ".parquet")
-                if norm_out.exists() and not force:
-                    norm_path = norm_out
-                    n = await run_sync(lambda: _count_rows(norm_path))
-                    data["normalized_reused"] = True
-                    msg += f" Reused cached Parquet {norm_path} ({n} variants)."
-                    log.info("Reused cached Parquet %s (%d variants)", norm_path, n)
-                else:
-                    await ctx.info(f"Auto-normalizing {dest.name} -> {norm_out.name}")
-                    norm_path = await run_sync(lambda: _normalize_vcf(dest, norm_out))
-                    n = await run_sync(lambda: _count_rows(norm_path))
-                    data["normalized_reused"] = False
-                    msg += f" Normalized to {norm_path} ({n} variants)."
-                    log.info("Auto-normalized %s (%d variants) -> %s", dest.name, n, norm_path)
-                data["normalized_path"] = str(norm_path)
-                data["n_variants"] = n
-            except Exception as exc:  # noqa: BLE001
-                msg += f" Auto-normalization failed: {exc}. You can retry with normalize_vcf."
-                log.warning("Auto-normalization of %s failed: %s", dest.name, exc)
-        else:
-            msg += " Pass it to normalize_vcf or compute_prs as the VCF path."
+            out_dir = (
+                Path(output_dir).expanduser()
+                if output_dir
+                else client.resolved_cache_dir(settings) / "samples"
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
 
-        return OpResult(success=True, message=msg, data=data)
+            await ctx.info(f"Resolving {label} on Zenodo ...")
+            try:
+                timeout = httpx.Timeout(60.0, read=300.0)
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
+                    meta_resp = await http.get(api_url)
+                    meta_resp.raise_for_status()
+                    files = meta_resp.json().get("files", [])
+                    chosen = _pick_vcf_file(files, filename)
+                    if chosen is None:
+                        available = ", ".join(str(f.get("key")) for f in files) or "(none)"
+                        return OpResult(
+                            success=False,
+                            message=(
+                                f"No VCF found in {label}. Available files: {available}. "
+                                "Pass filename= to pick one explicitly."
+                            ),
+                        )
+                    download_url = _zenodo_download_url(chosen)
+                    if not download_url:
+                        return OpResult(
+                            success=False,
+                            message=f"Could not resolve a download URL for '{chosen.get('key')}'.",
+                        )
+
+                    dest = out_dir / str(chosen["key"])
+                    total = int(chosen.get("size") or 0)
+                    downloaded = 0
+                    reused_cache = False
+                    if dest.exists() and not force and (total == 0 or dest.stat().st_size == total):
+                        # Idempotent cache hit — don't re-pull hundreds of MB. list_genomes
+                        # already treats this same file as already_downloaded.
+                        reused_cache = True
+                        await ctx.info(
+                            f"{chosen['key']} already cached at {dest} "
+                            f"({dest.stat().st_size / 1e9:.2f} GB) — reusing, skipping download."
+                        )
+                    else:
+                        await ctx.info(
+                            f"Downloading {chosen['key']} ({total / 1e9:.2f} GB) "
+                            f"from {label} -> {dest}"
+                        )
+                        await ctx.report_progress(progress=0, total=max(1, total))
+                        # Write to a temp file + atomic rename so concurrent fetchers of the
+                        # same sample don't read or race on a half-written VCF.
+                        tmp = dest.with_name(dest.name + ".part")
+                        with tmp.open("wb") as fh:
+                            async with http.stream("GET", download_url) as resp:
+                                resp.raise_for_status()
+                                total = int(resp.headers.get("content-length") or total) or total
+                                async for chunk in resp.aiter_bytes(chunk_size=1 << 20):
+                                    fh.write(chunk)
+                                    downloaded += len(chunk)
+                                    if total:
+                                        await ctx.report_progress(progress=downloaded, total=total)
+                        tmp.replace(dest)
+            except Exception as exc:  # noqa: BLE001 — download outcome is data, not a protocol error
+                return OpResult(success=False, message=f"Sample download failed: {exc}")
+
+            file_bytes = dest.stat().st_size
+            if reused_cache:
+                log.info(
+                    "Reused cached genome %s (%d bytes) at %s",
+                    chosen["key"],
+                    file_bytes,
+                    dest,
+                )
+            else:
+                log.info(
+                    "Downloaded sample genome %s (%d bytes) -> %s", chosen["key"], downloaded, dest
+                )
+
+            data: dict = {
+                "path": str(dest),
+                "filename": str(chosen["key"]),
+                "bytes": file_bytes,
+                "downloaded_bytes": downloaded,
+                "reused_cache": reused_cache,
+                "source": label,
+            }
+            verb = "Reused cached" if reused_cache else "Downloaded"
+            msg = f"{verb} {chosen['key']} ({file_bytes / 1e9:.2f} GB) from {label}."
+
+            if auto_normalize:
+                try:
+                    norm_out = normalized_cache_path(settings, dest)
+                    cached = None if force else reusable_normalized_cache(settings, dest)
+                    if cached is not None:
+                        norm_path = cached
+                        n = await run_sync(lambda: _count_rows(norm_path))
+                        data["normalized_reused"] = True
+                        msg += f" Reused cached Parquet {norm_path} ({n} variants)."
+                        log.info("Reused cached Parquet %s (%d variants)", norm_path, n)
+                    else:
+                        await ctx.info(f"Auto-normalizing {dest.name} -> {norm_out.name}")
+                        if settings.isolate_native_scoring:
+                            norm_path = Path(
+                                await _run_isolated_normalize(
+                                    dest,
+                                    norm_out,
+                                    None,
+                                    ctx=ctx,
+                                    message=f"{dest.name}: still normalizing in an isolated worker",
+                                )
+                            )
+                        else:
+                            from just_prs.normalize import normalize_vcf as _normalize_vcf
+
+                            norm_path = await run_sync(lambda: _normalize_vcf(dest, norm_out))
+                        n = await run_sync(lambda: _count_rows(norm_path))
+                        data["normalized_reused"] = False
+                        msg += f" Normalized to {norm_path} ({n} variants)."
+                        log.info("Auto-normalized %s (%d variants) -> %s", dest.name, n, norm_path)
+                    data["normalized_path"] = str(norm_path)
+                    data["n_variants"] = n
+                except Exception as exc:  # noqa: BLE001
+                    msg += f" Auto-normalization failed: {exc}. You can retry with normalize_vcf."
+                    log.warning("Auto-normalization of %s failed: %s", dest.name, exc)
+            else:
+                msg += " Pass this raw VCF directly to a compute tool; normalization is optional."
+
+            return OpResult(success=True, message=msg, data=data)
+
+        return await jobs.submit(
+            "download_sample_genome",
+            {
+                "sample": sample,
+                "output_dir": output_dir,
+                "record_url": record_url,
+                "filename": filename,
+                "auto_normalize": auto_normalize,
+                "force": force,
+            },
+            _run,
+        )
 
     @mcp.tool(
         annotations=ToolAnnotations(title="List genomes", **_CACHE_ONLY),
@@ -1553,9 +1966,9 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
 
         Use this to discover genomes you can score or **compare** (Anton + Livia
         are the built-in pair):
-        - Which genomes have already been downloaded (ready for normalize_vcf).
+        - Which genomes have already been downloaded (ready for direct scoring).
         - Which genomes have already been normalized (ready for compute_prs
-          / ``compute_prs_by_trait`` as a ``samples`` entry).
+          / ``compute_prs_by_trait`` as an optional reusable fast path).
         - Which pre-configured samples are available for download.
 
         No network access required — reads the local filesystem only.
@@ -1563,7 +1976,6 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         return _scan_genome_catalog(settings)
 
     @mcp.tool(
-        task=True,
         annotations=ToolAnnotations(title="VCF meta-info", openWorldHint=True, **_CACHE_ONLY),
     )
     async def vcf_metainfo(
@@ -1594,7 +2006,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         — though those tools default to ``"auto"`` and derive the same thing) and
         ``recommended_superpopulation`` (feed as ``superpopulation``). Set
         ``infer_population=False`` to skip ancestry inference (it pulls a small model
-        from HuggingFace on first use). Runs as a background task.
+        from HuggingFace on first use).
         """
         import polars as pl
 
@@ -1707,9 +2119,11 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
     ) -> PRSResult:
         """Compute a polygenic risk score for one genome against one PGS model.
 
-        Scores a single VCF (or a reused ``genotypes_path`` Parquet from
-        ``normalize_vcf``) against one PGS ID. For a trait panel — one genome or
-        several — use ``compute_prs_by_trait(samples=[...])``, then
+        Pass the raw VCF directly; a separate ``normalize_vcf`` call is not needed.
+        If this VCF has a fresh normalized cache, it is reused automatically;
+        ``genotypes_path`` is the explicit Parquet fast path. For a trait panel —
+        one genome or several — use
+        ``compute_prs_by_trait(samples=[...])``, then
         ``compare_genomes`` / ``build_prs_prompt`` / ``plot_trait_panel``.
 
         **Reference restoration (F15/F22).** ``reference_restoration`` fills a scoring
@@ -1745,7 +2159,13 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
                 gpath = _require_file(genotypes_path, "Genotypes Parquet")
                 genotypes_lf = pl.scan_parquet(gpath)
             else:
-                _require_file(vcf_path, "VCF")
+                source = _require_file(vcf_path, "VCF")
+                cached = reusable_normalized_cache(settings, source)
+                if cached is not None:
+                    import polars as pl
+
+                    log.info("Reusing normalized genotype cache %s", cached)
+                    genotypes_lf = pl.scan_parquet(cached)
             scope = _auto_scope(reference_restoration, vcf_path, genotypes_path)
             return cat.compute_prs(
                 vcf_path=vcf_path,
@@ -1763,21 +2183,21 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             raise ToolError(f"PRS computation failed for {pgs_id}: {exc}") from exc
 
     @mcp.tool(
-        task=True,
         annotations=ToolAnnotations(title="Compute PRS (batch)", **_CACHE_ONLY),
     )
     async def compute_prs_batch(
         vcf_path: str,
         pgs_ids: list[str],
-        ctx: Context,
         genome_build: str | None = None,
         attach_performance: bool = False,
         reference_restoration: str = "auto",
         genotype_input_mode: str = "auto",
-    ) -> list[PRSResult]:
-        """Compute PRS for one genome against many PGS models (background task).
+    ) -> PRSJob:
+        """Compute PRS for one genome against many PGS models.
 
-        Memory-safe DuckDB engine with spill-to-disk; reuses the parsed VCF and
+        Pass the raw VCF directly; a separate normalization call is not required.
+        The tool transparently creates or reuses a collision-safe normalized cache,
+        then uses the memory-safe DuckDB engine with spill-to-disk. It reuses the
         scoring caches across scores. This is still **one genome × many PGS IDs**.
         For a trait panel across people, use ``compute_prs_by_trait(samples=[...])``
         then ``compare_genomes`` / ``build_prs_prompt``.
@@ -1789,66 +2209,97 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         universe is resolved once and reused across every score. ``genotype_input_mode``
         (``"auto"`` / ``"variant_only"`` / ``"all_sites"``) controls how absent loci
         are read.
-        """
-        b = client.build(settings, genome_build)
-        cat = client.make_catalog(settings)
-        _require_file(vcf_path, "VCF")
-        scope = await run_sync(lambda: _auto_scope(reference_restoration, vcf_path, None))
 
-        await ctx.info(
-            f"Batch-scoring {len(pgs_ids)} PGS IDs against {Path(vcf_path).name} "
-            f"(reference_restoration={_scope_label(scope)})"
-        )
-        batch = await run_sync(
-            lambda: cat.compute_prs_batch(
+        Returns a ``PRSJob`` immediately. When done, ``result`` is the list of
+        successful ``PRSResult`` objects. If status is queued or running, poll
+        ``prs_job_status(job_id, wait_seconds=25)``.
+        """
+        source = _require_file(vcf_path, "VCF")
+        if not pgs_ids:
+            raise ToolError("pgs_ids must contain at least one PGS ID.")
+
+        async def _run(ctx: Any) -> list[PRSResult]:
+            b = client.build(settings, genome_build)
+            genotypes_cache: str | None = None
+            if settings.auto_cache_vcf_for_batch:
+                normalized, _ = await _ensure_normalized_cache(settings, source, ctx)
+                genotypes_cache = str(normalized)
+            scope = await run_sync(lambda: _auto_scope(reference_restoration, vcf_path, None))
+
+            await ctx.info(
+                f"Batch-scoring {len(pgs_ids)} PGS IDs against {Path(vcf_path).name} "
+                f"(reference_restoration={_scope_label(scope)})"
+            )
+            batch = await _compute_catalog_batch(
+                settings,
                 vcf_path=vcf_path,
+                genotypes_path=genotypes_cache,
                 pgs_ids=pgs_ids,
                 genome_build=b,
                 genotype_input_mode=genotype_input_mode,
                 attach_performance=attach_performance,
                 reference_restoration=scope,
+                ctx=ctx,
+                heartbeat_message=(
+                    f"{Path(vcf_path).name}: still scoring {len(pgs_ids)} PGS ID(s)"
+                ),
             )
+            await ctx.info(
+                f"Computed {batch.n_ok}/{batch.n_total} score(s); {batch.n_failed} failed"
+            )
+            return batch.results
+
+        return await jobs.submit(
+            "compute_prs_batch",
+            {
+                "vcf_path": str(source),
+                "pgs_ids": pgs_ids,
+                "genome_build": genome_build,
+                "attach_performance": attach_performance,
+                "reference_restoration": reference_restoration,
+                "genotype_input_mode": genotype_input_mode,
+            },
+            _run,
         )
-        # compute_prs_batch returns a PRSBatchResult (results + per-score outcomes);
-        # the tool's contract is the list of successful PRSResults.
-        await ctx.info(f"Computed {batch.n_ok}/{batch.n_total} score(s); {batch.n_failed} failed")
-        return batch.results
 
     @mcp.tool(
-        task=True,
         description=_tool_description(
             "Compute the PRS scores associated with a trait for one or more genomes.",
-            """
+            f"""
+            {_DIRECT_VCF_INPUT}
+
             ``trait_id`` may be an EFO or MONDO identifier. ``samples`` is always a
             list (one genome is fine): each entry is ``Label=path`` or a bare path;
             ``.parquet`` is a normalized genotype source. Every genome is auto-saved;
             the return carries ``reports``, ``result_paths``, and (when models have
-            percentiles) ``html_url`` on HTTP or ``html_path`` on stdio — the
-            just-prs trait HTML report (same page as ``prs plot trait -o *.html``).
+            percentiles) the primary ``html_link`` plus transport-specific
+            ``html_url`` / ``html_path`` — the just-prs trait HTML report (same page
+            as ``prs plot trait -o *.html``).
             Pass ``result_paths`` to ``compare_genomes`` (2+), ``plot_trait_panel``,
             or ``build_prs_prompt``.
 
-            **Profile (curation):** ``profile="curated"`` (default) returns an
-            interpreted *shortlist* — it drops toy scores (<10 variants), scores with
-            no performance evidence, scores below the C_wt coverage floor, and de-dups
-            score families. Use ``profile="all"`` for the raw panel.
+            **Profile (curation):** ``profile="all"`` (default) returns the raw
+            associated panel. ``profile="curated"`` is the interpreted *shortlist* —
+            it drops toy scores (<10 variants), scores with no performance evidence,
+            scores below the C_wt coverage floor, and de-dups score families.
 
             ``interpret=True`` (default) attaches percentiles/quality per model.
             Set ``interpret=False`` for raw scores only — the report then says so.
             ``reference_restoration`` defaults to ``"auto"``. ``superpopulation``
             may be a 1000G code or ``"auto"``. Set ``include_prompt=True`` to also
             attach the just-prs LLM prompt covering every genome in this call.
+
+            {_LONG_TASK_RETRY}
             """,
         ),
         annotations=ToolAnnotations(
-            title="Compute PRS by trait (give user html_url)",
+            title="Compute PRS by trait (give user html_link)",
             **_LOCAL_WRITE,
         ),
     )
     async def compute_prs_by_trait(
         trait_id: str,
         samples: list[str],
-        ctx: Context,
         genome_build: str | None = None,
         include_children: bool = False,
         limit: int | None = None,
@@ -1857,263 +2308,325 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         superpopulation: str = "EUR",
         panel: str | None = None,
         top_n: int | None = None,
-        profile: str = "curated",
+        profile: str = "all",
         min_match_rate: float | None = None,
         min_auroc: float | None = None,
         build: str | None = None,
         ancestry: str | None = None,
         reference_restoration: str = "auto",
         genotype_input_mode: str = "auto",
-    ) -> TraitPRSReports:
+    ) -> PRSJob:
         """Compute the PRS scores associated with a trait for one or more genomes."""
         if profile not in ("curated", "all"):
             raise ToolError("profile must be 'curated' or 'all'.")
+        if limit is not None and limit < 1:
+            raise ToolError("limit must be at least 1 when provided.")
+        if top_n is not None and top_n < 1:
+            raise ToolError("top_n must be at least 1 when provided.")
+        requested_superpop = superpopulation.strip().upper()
+        if requested_superpop != "AUTO" and requested_superpop not in _SUPERPOPS:
+            raise ToolError(f"superpopulation must be 'auto' or one of: {', '.join(_SUPERPOPS)}.")
         genome_specs = _resolve_genome_samples(samples)
-        b = client.build(settings, genome_build)
-        try:
-            with client.make_rest_client() as rest:
-                trait = rest.get_trait(trait_id)
-        except Exception as exc:  # noqa: BLE001
-            raise ToolError(f"Trait lookup failed for {trait_id}: {exc}") from exc
 
-        pgs_ids = list(dict.fromkeys(trait.associated_pgs_ids))
-        if include_children:
-            pgs_ids = list(dict.fromkeys([*pgs_ids, *trait.child_associated_pgs_ids]))
-        n_total = len(pgs_ids)
-        selected_ids = pgs_ids[:limit] if limit is not None and limit >= 0 else pgs_ids
-        n_skipped = max(0, n_total - len(selected_ids))
-        n_genomes = len(genome_specs)
-        work_total = max(1, len(selected_ids) * n_genomes)
-
-        await ctx.info(
-            f"Trait {trait.id} has {n_total} candidate PGS ID(s); scoring {len(selected_ids)} "
-            f"on {n_genomes} genome(s)"
-        )
-        await ctx.report_progress(progress=0, total=work_total)
-
-        meta_by_id = await run_sync(lambda: _score_metadata_map(settings, selected_ids))
-        out_dir = results_dir(settings)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        safe_trait = trait.id.replace(":", "_").replace("/", "_")
-        reports: list[TraitPRSReport] = []
-
-        import polars as pl
-
-        for genome_idx, (label, sample_vcf, sample_geno) in enumerate(genome_specs):
-            genotypes_lf = None
-            if sample_geno:
-                gpath = _require_file(sample_geno, "Genotypes Parquet")
-                genotypes_lf = pl.scan_parquet(gpath)
-                batch_vcf = sample_vcf or str(gpath)
-            else:
-                batch_vcf = str(_require_file(sample_vcf or "", "VCF"))
-
-            scope = await run_sync(
-                lambda vcf=sample_vcf, geno=sample_geno: _auto_scope(
-                    reference_restoration, vcf, geno
-                )
-            )
-            resolved_superpop = superpopulation
-            ancestry_note: str | None = None
-            if superpopulation.strip().lower() == "auto":
-                anc_source = sample_geno or sample_vcf
-                try:
-                    anc = await run_sync(
-                        lambda src=anc_source: client.make_catalog(settings).infer_ancestry(
-                            genotypes_path=src,
-                            panel=client.panel(settings, panel),
-                            sample_build=b,
-                        )
-                    )
-                    resolved_superpop = anc.superpopulation
-                    ancestry_note = (
-                        f"inferred ancestry {resolved_superpop} "
-                        f"({anc.confidence:.0%} conf) for percentiles"
-                    )
-                    await ctx.info(f"{label}: {ancestry_note}")
-                except Exception as exc:  # noqa: BLE001 — ancestry is best-effort
-                    resolved_superpop = "EUR"
-                    ancestry_note = f"ancestry inference failed ({exc}); defaulted to EUR"
-                    await ctx.info(f"{label}: {ancestry_note}")
-
-            rows: list[TraitScoreRow] = []
-            detected_genome_build: str | None = None
-            build_mismatch = False
+        async def _run(ctx: Any) -> TraitPRSReports:
+            b = client.build(settings, genome_build)
             try:
-                batch = await run_sync(
-                    lambda vcf=batch_vcf, lf=genotypes_lf, rest=scope: client.make_catalog(
-                        settings
-                    ).compute_prs_batch(
-                        vcf_path=vcf,
+                with client.make_rest_client() as rest:
+                    trait = rest.get_trait(trait_id)
+            except Exception as exc:  # noqa: BLE001
+                raise ToolError(f"Trait lookup failed for {trait_id}: {exc}") from exc
+
+            pgs_ids = list(dict.fromkeys(trait.associated_pgs_ids))
+            if include_children:
+                pgs_ids = list(dict.fromkeys([*pgs_ids, *trait.child_associated_pgs_ids]))
+            n_total = len(pgs_ids)
+            selected_ids = pgs_ids[:limit] if limit is not None and limit >= 0 else pgs_ids
+            n_skipped = max(0, n_total - len(selected_ids))
+            n_genomes = len(genome_specs)
+            work_total = max(1, len(selected_ids) * n_genomes)
+
+            await ctx.info(
+                f"Trait {trait.id} has {n_total} candidate PGS ID(s); scoring {len(selected_ids)} "
+                f"on {n_genomes} genome(s)"
+            )
+            await ctx.report_progress(progress=0, total=work_total)
+
+            meta_by_id = await run_sync(lambda: _score_metadata_map(settings, selected_ids))
+            out_dir = results_dir(settings)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            safe_trait = trait.id.replace(":", "_").replace("/", "_")
+            reports: list[TraitPRSReport] = []
+
+            for genome_idx, (label, sample_vcf, sample_geno) in enumerate(genome_specs):
+                genotypes_cache: str | None = None
+                if sample_geno:
+                    gpath = _require_file(sample_geno, "Genotypes Parquet")
+                    genotypes_cache = str(gpath)
+                    batch_vcf = sample_vcf or str(gpath)
+                else:
+                    source_vcf = _require_file(sample_vcf or "", "VCF")
+                    if settings.auto_cache_vcf_for_batch:
+                        normalized, _ = await _ensure_normalized_cache(settings, source_vcf, ctx)
+                        genotypes_cache = str(normalized)
+                    batch_vcf = str(source_vcf)
+
+                scope = await run_sync(
+                    lambda vcf=sample_vcf, geno=sample_geno: _auto_scope(
+                        reference_restoration, vcf, geno
+                    )
+                )
+                resolved_superpop = requested_superpop
+                ancestry_note: str | None = None
+                if requested_superpop == "AUTO":
+                    anc_source = genotypes_cache or sample_geno or sample_vcf
+                    try:
+                        anc = await run_sync(
+                            lambda src=anc_source: client.make_catalog(settings).infer_ancestry(
+                                genotypes_path=src,
+                                panel=client.panel(settings, panel),
+                                sample_build=b,
+                            )
+                        )
+                        resolved_superpop = anc.superpopulation
+                        ancestry_note = (
+                            f"inferred ancestry {resolved_superpop} "
+                            f"({anc.confidence:.0%} conf) for percentiles"
+                        )
+                        await ctx.info(f"{label}: {ancestry_note}")
+                    except Exception as exc:  # noqa: BLE001 — ancestry is best-effort
+                        resolved_superpop = "EUR"
+                        ancestry_note = f"ancestry inference failed ({exc}); defaulted to EUR"
+                        await ctx.info(f"{label}: {ancestry_note}")
+
+                rows: list[TraitScoreRow] = []
+                detected_genome_build: str | None = None
+                build_mismatch = False
+                try:
+                    batch = await _compute_catalog_batch(
+                        settings,
+                        vcf_path=batch_vcf,
+                        genotypes_path=genotypes_cache,
                         pgs_ids=selected_ids,
                         genome_build=b,
                         genotype_input_mode=genotype_input_mode,
-                        genotypes_lf=lf,
                         attach_performance=interpret,
-                        reference_restoration=rest,
+                        reference_restoration=scope,
+                        ctx=ctx,
+                        heartbeat_message=(
+                            f"{label}: still scoring {len(selected_ids)} PGS ID(s); "
+                            "the MCP server remains responsive"
+                        ),
                     )
-                )
-                by_id = {result.pgs_id: result for result in batch.results}
-                errors = {o.pgs_id: o.error for o in batch.outcomes if o.status != "ok"}
-                for pgs_id in selected_ids:
-                    result = by_id.get(pgs_id)
-                    if result is None:
-                        rows.append(
-                            TraitScoreRow(
-                                pgs_id=pgs_id,
-                                status="failed",
-                                error=errors.get(pgs_id) or "No result returned by batch scoring.",
+                    by_id = {result.pgs_id: result for result in batch.results}
+                    errors = {o.pgs_id: o.error for o in batch.outcomes if o.status != "ok"}
+                    for pgs_id in selected_ids:
+                        result = by_id.get(pgs_id)
+                        if result is None:
+                            rows.append(
+                                TraitScoreRow(
+                                    pgs_id=pgs_id,
+                                    status="failed",
+                                    error=errors.get(pgs_id)
+                                    or "No result returned by batch scoring.",
+                                )
                             )
-                        )
-                        continue
-                    if detected_genome_build is None and result.detected_genome_build:
-                        detected_genome_build = result.detected_genome_build
-                    build_mismatch = build_mismatch or bool(result.build_mismatch)
-                    rows.append(
-                        _trait_score_row(
+                            continue
+                        if detected_genome_build is None and result.detected_genome_build:
+                            detected_genome_build = result.detected_genome_build
+                        build_mismatch = build_mismatch or bool(result.build_mismatch)
+                        try:
+                            row = _trait_score_row(
+                                settings=settings,
+                                result=result,
+                                interpret=interpret,
+                                superpopulation=resolved_superpop,
+                                panel=panel,
+                                meta=meta_by_id.get(pgs_id),
+                            )
+                        except Exception as exc:  # noqa: BLE001 — isolate one broken PGS
+                            log.exception("%s: interpretation failed for %s", label, pgs_id)
+                            row = _trait_score_row(
+                                settings=settings,
+                                result=result,
+                                interpret=False,
+                                superpopulation=resolved_superpop,
+                                panel=panel,
+                                meta=meta_by_id.get(pgs_id),
+                            )
+                            row.error = f"Interpretation failed; raw PRS retained: {exc}"
+                        rows.append(row)
+                except Exception as exc:  # noqa: BLE001
+                    rows = [
+                        TraitScoreRow(pgs_id=pgs_id, status="failed", error=str(exc))
+                        for pgs_id in selected_ids
+                    ]
+
+                n_scored = sum(1 for row in rows if row.status == "scored")
+                n_failed = sum(1 for row in rows if row.status == "failed")
+                n_reliable = sum(1 for row in rows if row.percentile_reliable)
+                match_rates = [row.match_rate for row in rows if row.match_rate is not None]
+                mean_match_rate = sum(match_rates) / len(match_rates) if match_rates else None
+                curated_rows, n_filtered, filter_summary = _apply_curation(
+                    rows,
+                    profile=profile,
+                    meta_by_id=meta_by_id,
+                    min_match_rate=min_match_rate,
+                    min_auroc=min_auroc,
+                    build=build,
+                    ancestry=ancestry,
+                )
+                ranked = sorted(curated_rows, key=_row_rank_key, reverse=True)
+                returned = ranked if top_n is None else ranked[: max(0, top_n)]
+                n_omitted = len(curated_rows) - len(returned)
+                needs_extended = min_match_rate is not None or min_auroc is not None
+
+                summary = (
+                    f"Scored {n_scored}/{len(selected_ids)} PGS ID(s) for "
+                    f"{trait.label or trait.id} "
+                    f"on {label} ({b}); {n_failed} failed, {n_skipped} skipped by limit"
+                )
+                if n_genomes > 1:
+                    summary += f"; {n_genomes} genomes in this call"
+                if mean_match_rate is not None:
+                    summary += (
+                        f"; mean coverage {mean_match_rate:.0%}, "
+                        f"{n_reliable} reliable percentile(s)"
+                    )
+                summary += f"; reference_restoration={_scope_label(scope)}"
+                if not interpret and n_scored:
+                    summary += (
+                        "; percentiles omitted (interpret=False) — re-run with "
+                        "interpret=True to place each score on the population "
+                        "distribution and get reliability/quality"
+                    )
+                if ancestry_note:
+                    summary += f"; {ancestry_note}"
+                if filter_summary:
+                    summary += f"; {filter_summary}"
+                if n_omitted:
+                    summary += f"; {n_omitted} row(s) trimmed from response by top_n={top_n}"
+                if build_mismatch:
+                    summary += (
+                        f"; WARNING: VCF build detected as {detected_genome_build} "
+                        f"but scored on {b} "
+                        "— coverage/percentiles are unreliable until resolved"
+                    )
+
+                report = TraitPRSReport(
+                    trait_id=trait.id,
+                    label=trait.label or trait.id,
+                    genome_build=b,
+                    detected_genome_build=detected_genome_build,
+                    build_mismatch=build_mismatch,
+                    n_requested=len(selected_ids),
+                    n_scored=n_scored,
+                    n_failed=n_failed,
+                    n_skipped=n_skipped,
+                    n_reliable=n_reliable,
+                    mean_match_rate=mean_match_rate,
+                    n_returned=len(returned),
+                    n_omitted=n_omitted,
+                    profile=profile,
+                    n_filtered=n_filtered,
+                    filter_summary=filter_summary,
+                    needs_extended=needs_extended,
+                    needs_extended_hint=_NEEDS_EXTENDED_HINT if needs_extended else None,
+                    rows=returned,
+                    summary=summary + ".",
+                    genome_label=label,
+                    superpopulation=resolved_superpop,
+                )
+                save_path = out_dir / f"{label}_{safe_trait}.json"
+                report.result_path = str(save_path)
+                save_path.write_text(report.model_dump_json(indent=2))
+                reports.append(report)
+                await ctx.report_progress(
+                    progress=min(work_total, (genome_idx + 1) * len(selected_ids)),
+                    total=work_total,
+                )
+
+            labels = [r.genome_label or f"sample_{i + 1}" for i, r in enumerate(reports)]
+            paths = [r.result_path for r in reports if r.result_path]
+            prompt = None
+            if include_prompt:
+                try:
+                    prompt_ancestry = reports[0].superpopulation if reports else None
+                    prompt = _build_prs_prompt(
+                        reports,
+                        kind="trait_results",
+                        ancestry=prompt_ancestry or "EUR",
+                        model_scope="usable" if profile == "curated" else "all",
+                    ).prompt
+                except ToolError:
+                    prompt = None
+            html_path = None
+            html_error = None
+            if any(row.percentile is not None for report in reports for row in report.rows):
+                html_file = out_dir / f"{_safe_report_stem(*labels, safe_trait)}.html"
+                try:
+                    html_path = str(
+                        _write_trait_html(
+                            reports,
+                            html_file,
                             settings=settings,
-                            result=result,
-                            interpret=interpret,
-                            superpopulation=resolved_superpop,
-                            panel=panel,
-                            meta=meta_by_id.get(pgs_id),
+                            ancestry=requested_superpop,
+                            model_scope="usable" if profile == "curated" else "all",
+                            panel=client.panel(settings, panel),
                         )
                     )
-            except Exception as exc:  # noqa: BLE001
-                rows = [
-                    TraitScoreRow(pgs_id=pgs_id, status="failed", error=str(exc))
-                    for pgs_id in selected_ids
-                ]
-
-            n_scored = sum(1 for row in rows if row.status == "scored")
-            n_failed = sum(1 for row in rows if row.status == "failed")
-            n_reliable = sum(1 for row in rows if row.percentile_reliable)
-            match_rates = [row.match_rate for row in rows if row.match_rate is not None]
-            mean_match_rate = sum(match_rates) / len(match_rates) if match_rates else None
-            curated_rows, n_filtered, filter_summary = _apply_curation(
-                rows,
-                profile=profile,
-                meta_by_id=meta_by_id,
-                min_match_rate=min_match_rate,
-                min_auroc=min_auroc,
-                build=build,
-                ancestry=ancestry,
+                except Exception as exc:  # noqa: BLE001 — HTML is optional, scores are primary
+                    html_error = str(exc)
+                    log.exception("Trait scores succeeded but the optional HTML report failed")
+            who = ", ".join(labels)
+            batch_summary = (
+                f"Scored {trait.label or trait.id} on {n_genomes} genome(s) ({who}); "
+                f"saved {len(paths)} report(s)"
             )
-            ranked = sorted(curated_rows, key=_row_rank_key, reverse=True)
-            returned = ranked if top_n is None else ranked[: max(0, top_n)]
-            n_omitted = len(curated_rows) - len(returned)
-            needs_extended = min_match_rate is not None or min_auroc is not None
-
-            summary = (
-                f"Scored {n_scored}/{len(selected_ids)} PGS ID(s) for {trait.label or trait.id} "
-                f"on {label} ({b}); {n_failed} failed, {n_skipped} skipped by limit"
-            )
-            if n_genomes > 1:
-                summary += f"; {n_genomes} genomes in this call"
-            if mean_match_rate is not None:
-                summary += (
-                    f"; mean coverage {mean_match_rate:.0%}, {n_reliable} reliable percentile(s)"
+            html_url = report_html_url(settings, html_path) if html_path else None
+            html_link = report_html_link(settings, html_path) if html_path else None
+            if html_link:
+                batch_summary += f"; OPEN the interactive HTML report: {html_link}"
+            elif html_error:
+                batch_summary += (
+                    f"; scores and JSON reports succeeded, but optional HTML failed: {html_error}"
                 )
-            summary += f"; reference_restoration={_scope_label(scope)}"
-            if not interpret and n_scored:
-                summary += (
-                    "; percentiles omitted (interpret=False) — re-run with interpret=True to "
-                    "place each score on the population distribution and get reliability/quality"
-                )
-            if ancestry_note:
-                summary += f"; {ancestry_note}"
-            if filter_summary:
-                summary += f"; {filter_summary}"
-            if n_omitted:
-                summary += f"; {n_omitted} row(s) trimmed from response by top_n={top_n}"
-            if build_mismatch:
-                summary += (
-                    f"; WARNING: VCF build detected as {detected_genome_build} but scored on {b} "
-                    "— coverage/percentiles are unreliable until resolved"
-                )
-
-            report = TraitPRSReport(
+            return TraitPRSReports(
                 trait_id=trait.id,
                 label=trait.label or trait.id,
-                genome_build=b,
-                detected_genome_build=detected_genome_build,
-                build_mismatch=build_mismatch,
-                n_requested=len(selected_ids),
-                n_scored=n_scored,
-                n_failed=n_failed,
-                n_skipped=n_skipped,
-                n_reliable=n_reliable,
-                mean_match_rate=mean_match_rate,
-                n_returned=len(returned),
-                n_omitted=n_omitted,
-                profile=profile,
-                n_filtered=n_filtered,
-                filter_summary=filter_summary,
-                needs_extended=needs_extended,
-                needs_extended_hint=_NEEDS_EXTENDED_HINT if needs_extended else None,
-                rows=returned,
-                summary=summary + ".",
-                genome_label=label,
-            )
-            save_path = out_dir / f"{label}_{safe_trait}.json"
-            report.result_path = str(save_path)
-            save_path.write_text(report.model_dump_json(indent=2))
-            reports.append(report)
-            await ctx.report_progress(
-                progress=min(work_total, (genome_idx + 1) * len(selected_ids)),
-                total=work_total,
+                n_samples=n_genomes,
+                sample_labels=labels,
+                result_paths=paths,
+                html_path=html_path,
+                html_url=html_url,
+                html_link=html_link,
+                html_error=html_error,
+                reports=reports,
+                prompt=prompt,
+                summary=batch_summary + ".",
             )
 
-        labels = [r.genome_label or f"sample_{i + 1}" for i, r in enumerate(reports)]
-        paths = [r.result_path for r in reports if r.result_path]
-        prompt = None
-        if include_prompt:
-            try:
-                prompt = _build_prs_prompt(
-                    reports,
-                    kind="trait_results",
-                    ancestry=superpopulation,
-                    model_scope="usable" if profile == "curated" else "all",
-                ).prompt
-            except ToolError:
-                prompt = None
-        html_path = None
-        if any(row.percentile is not None for report in reports for row in report.rows):
-            html_file = out_dir / f"{_safe_report_stem(*labels, safe_trait)}.html"
-            try:
-                html_path = str(
-                    _write_trait_html(
-                        reports,
-                        html_file,
-                        settings=settings,
-                        ancestry=superpopulation,
-                        model_scope="usable" if profile == "curated" else "all",
-                        panel=client.panel(settings, panel),
-                    )
-                )
-            except ToolError as exc:
-                log.info("Skipped trait HTML report: %s", exc)
-        who = ", ".join(labels)
-        batch_summary = (
-            f"Scored {trait.label or trait.id} on {n_genomes} genome(s) ({who}); "
-            f"saved {len(paths)} report(s)"
-        )
-        html_url = report_html_url(settings, html_path) if html_path else None
-        if html_url:
-            batch_summary += f"; open {html_url}"
-        elif html_path:
-            batch_summary += f"; HTML report at {html_path}"
-        return TraitPRSReports(
-            trait_id=trait.id,
-            label=trait.label or trait.id,
-            n_samples=n_genomes,
-            sample_labels=labels,
-            result_paths=paths,
-            html_path=html_path,
-            html_url=html_url,
-            reports=reports,
-            prompt=prompt,
-            summary=batch_summary + ".",
+        return await jobs.submit(
+            "compute_prs_by_trait",
+            {
+                "trait_id": trait_id,
+                "samples": samples,
+                "genome_build": genome_build,
+                "include_children": include_children,
+                "limit": limit,
+                "interpret": interpret,
+                "include_prompt": include_prompt,
+                "superpopulation": superpopulation,
+                "panel": panel,
+                "top_n": top_n,
+                "profile": profile,
+                "min_match_rate": min_match_rate,
+                "min_auroc": min_auroc,
+                "build": build,
+                "ancestry": ancestry,
+                "reference_restoration": reference_restoration,
+                "genotype_input_mode": genotype_input_mode,
+            },
+            _run,
         )
 
     @mcp.tool(
@@ -2289,7 +2802,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             """,
         ),
         annotations=ToolAnnotations(
-            title="Plot trait panel (give user html_url)",
+            title="Plot trait panel (give user html_link)",
             **_LOCAL_WRITE,
         ),
     )
@@ -2329,10 +2842,11 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             panel=client.panel(settings, panel),
         )
         html_url = report_html_url(settings, written)
-        where = html_url or str(written)
+        html_link = report_html_link(settings, written)
         summary = (
             f"just-prs HTML report for {primary.label} ({primary.trait_id}): "
-            f"{n_markers} model marker(s) across {len(reports)} genome(s) at {where}"
+            f"{n_markers} model marker(s) across {len(reports)} genome(s). "
+            f"OPEN the interactive report: {html_link}"
         )
         if n_markers == 0:
             summary += " — no scored model had a percentile (compute with interpret=True)"
@@ -2341,6 +2855,7 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             label=primary.label,
             html_path=str(written),
             html_url=html_url,
+            html_link=html_link,
             n_markers=n_markers,
             n_samples=len(reports),
             sample_labels=labels,
@@ -2388,15 +2903,20 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
         """
         return (
             f"I want to compute polygenic risk scores for '{trait}' on these genomes: "
-            f"{samples}. Search the PGS Catalog for the trait ID, normalize each VCF "
-            "if needed, call `compute_prs_by_trait(trait_id, samples=[...], "
+            f"{samples}. Search the PGS Catalog for the trait ID. Pass each raw VCF "
+            "directly to `compute_prs_by_trait`; do not call `normalize_vcf` as a "
+            "prerequisite. If `list_genomes` already exposes a normalized Parquet, "
+            "that cached path is an optional fast path. Call "
+            "`compute_prs_by_trait(trait_id, samples=[...], "
             "interpret=True)`, then `build_prs_prompt(result_paths=...)` for a "
             "reusable write-up. If two or more genomes were scored, also call "
             "`compare_genomes(result_paths=...)` and say who is higher/lower only "
             "after checking trait directionality. REQUIRED: if the compute or "
-            "plot result has `html_url`, put that exact URL in your reply as a "
-            "markdown link and tell the user to open it; if only `html_path` is "
-            "set, tell them to open the file. Never paste the HTML."
+            "plot result has `html_link`, put that exact target in your reply as "
+            "a markdown link and tell the user to open the interactive report. "
+            "Never paste the HTML. `compute_prs_by_trait` returns a PRSJob: if "
+            "status is running, poll `prs_job_status(job_id, wait_seconds=25)` "
+            "until done. Do not start a second identical compute."
         )
 
     @mcp.prompt
@@ -2406,25 +2926,28 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
     ) -> str:
         """Prompt template: interpretable by-trait PRS for one or more genomes.
 
-        Encodes the recipe (resolve → ancestry → curated compute → concordance →
+        Encodes the recipe (resolve → ancestry → by-trait compute → concordance →
         compare when 2+ → caveats). ``samples`` is a comma-separated
         ``Label=path`` list (one genome is fine).
         """
         return (
             f"Produce an interpretable polygenic-risk read for '{trait}' from these "
             f"genomes: {samples}. A raw by-trait panel can be 100+ scores spanning "
-            "the full 0–100 percentile range — trim it to a trustworthy shortlist "
-            "and report the consensus (and the between-person difference, if several "
+            "the full 0–100 percentile range — report the full panel by default, "
+            "then the consensus (and the between-person difference, if several "
             "genomes). Follow this method:\n\n"
             "1. **Resolve the trait.** Use `search_traits` / `trait_info` to get the "
             "ontology ID (EFO or MONDO). If several traits match, confirm which one.\n"
             "2. **Confirm ancestry.** Percentiles are only meaningful when the "
             "reference panel matches each person's genetic ancestry. Ask (or note the "
             "default EUR assumption) and pass it as `superpopulation`. Flag mismatches.\n"
-            "3. **Curated by-trait computation.** Call `compute_prs_by_trait(trait_id, "
-            "samples=[...], interpret=True, profile='curated', "
-            "superpopulation=<ancestry>)`. Read each report's `filter_summary` / "
-            "`n_filtered`. Use `profile='all'` only if asked.\n"
+            "3. **By-trait computation.** Pass raw VCF paths directly; "
+            "`normalize_vcf` is optional and must not be inserted as a prerequisite. "
+            "Call `compute_prs_by_trait(trait_id, "
+            "samples=[...], interpret=True, "
+            "superpopulation=<ancestry>)`. Default `profile` is `'all'` (every "
+            "associated score). Read each report's `filter_summary` / `n_filtered`. "
+            "Pass `profile='curated'` only if asked for a shortlist.\n"
             "4. **Compare when there are 2+ genomes.** Pass the returned "
             "`result_paths` to `compare_genomes`. The headline is the median "
             "in-scope percentile. Do not declare a winner until you know whether a "
@@ -2434,11 +2957,14 @@ def register_compute(mcp: FastMCP, settings: Settings) -> None:
             "6. **Reusable write-up.** Call `build_prs_prompt(result_paths=...)` and "
             "follow that prompt (or `interpret_trait_results`).\n"
             "7. **Give the user the HTML report.** If `compute_prs_by_trait` or "
-            "`plot_trait_panel` returned `html_url`, your reply MUST include that "
-            "exact URL as a markdown link and tell the user to open it. Do not "
-            "skip it. If only `html_path` is set, tell them to open the file. "
-            "Never paste the HTML.\n"
-            "8. **State caveats.** Coverage, ancestry match, quality tier, and that a "
+            "`plot_trait_panel` returned `html_link`, your reply MUST include that "
+            "exact target as a markdown link and explicitly tell the user to open "
+            "the interactive report. Never paste the HTML.\n"
+            "8. **Poll, do not retry.** `compute_prs_by_trait` returns a PRSJob. "
+            "If status is queued or running, call `prs_job_status(job_id, "
+            "wait_seconds=25)` until done or failed. Never start a second identical "
+            "compute — the server reuses the in-flight job.\n"
+            "9. **State caveats.** Coverage, ancestry match, quality tier, and that a "
             "PRS is one predisposition factor among many — not a diagnosis. For "
             "disease traits with a z-score, call `absolute_risk`.\n"
         )

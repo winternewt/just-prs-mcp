@@ -62,6 +62,58 @@ async def test_genomes_resource_mirrors_list_genomes(tmp_path):
     assert payload["downloaded"][0]["sample_alias"] == "anton"
 
 
+def test_stdio_mcp_command_starts_this_server():
+    """Cursor-path helper must launch the local just-prs-mcp stdio entrypoint."""
+    from just_prs_mcp.agent import stdio_mcp_argv, stdio_mcp_command
+
+    argv = stdio_mcp_argv()
+    assert argv[-1] == "stdio"
+    assert "just-prs-mcp" in argv[0]
+    assert "stdio" in stdio_mcp_command()
+
+
+def test_stdio_mcp_env_matches_cursor_isolation(tmp_path):
+    """The stdio child must isolate native scoring and return jobs immediately."""
+    from just_prs_mcp.agent import stdio_mcp_env
+    from just_prs_mcp.settings import Settings
+
+    cache_dir = str(tmp_path)
+    env = stdio_mcp_env(
+        Settings(
+            isolate_native_scoring=True,
+            job_grace_seconds=0.0,
+            cache_dir=cache_dir,
+            log_file="off",
+        )
+    )
+    assert env["PRS_MCP_ISOLATE_NATIVE_SCORING"] == "true"
+    assert env["PRS_MCP_JOB_GRACE_SECONDS"] == "0.0"
+    assert env["PRS_MCP_CACHE_DIR"] == cache_dir
+    assert env["PRS_CACHE_DIR"] == cache_dir
+    assert env["PRS_MCP_LOG_FILE"] == "off"
+
+
+async def test_agno_mcp_tools_connect_over_stdio():
+    """Agno can attach to a real stdio server the same way Cursor does."""
+    from agno.tools.mcp import MCPTools
+
+    from just_prs_mcp.agent import stdio_mcp_server_params
+    from just_prs_mcp.settings import Settings
+
+    settings = Settings(
+        isolate_native_scoring=True,
+        job_grace_seconds=0.0,
+        log_file="off",
+    )
+    async with MCPTools(
+        server_params=stdio_mcp_server_params(settings),
+        transport="stdio",
+        timeout_seconds=30,
+    ) as mcp_tools:
+        names = set(mcp_tools.functions)
+    assert {"compute_prs_by_trait", "prs_job_status", "compare_genomes"} <= names
+
+
 async def test_agno_mcp_tools_connect_to_in_memory_server():
     """Agno discovers the actual FastMCP tool surface without starting a subprocess."""
     from agno.tools.mcp import MCPTools
@@ -70,7 +122,7 @@ async def test_agno_mcp_tools_connect_to_in_memory_server():
     from just_prs_mcp.server import build_server
     from just_prs_mcp.settings import Settings
 
-    transport = FastMCPTransport(build_server(mode="essentials", settings=Settings()))
+    transport = FastMCPTransport(build_server(mode="essentials", settings=Settings(log_file="off")))
     async with transport.connect_session() as session, MCPTools(session=session) as mcp_tools:
         assert {
             "search_scores",

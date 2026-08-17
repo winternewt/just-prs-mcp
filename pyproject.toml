@@ -1,6 +1,6 @@
 [project]
 name = "just-prs-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "An MCP server wrapping just-prs — PGS Catalog search and polygenic risk score computation"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -16,10 +16,7 @@ maintainers = [
 keywords = ["mcp", "fastmcp", "prs", "pgs-catalog", "polygenic-risk-score", "genomics"]
 
 dependencies = [
-    # `tasks` extra enables real MCP background tasks (@mcp.tool(task=True)).
-    # Default backend is in-memory (memory://) — zero config, no Redis needed.
-    # Set FASTMCP_DOCKET_URL=redis://... only for distributed/persistent tasks.
-    "fastmcp[tasks]>=3.4.7",
+    "fastmcp>=3.4.7",
     "pydantic>=2.13.4",
     "pydantic-settings>=2.15.0",
     "typer>=0.27.1",
@@ -76,7 +73,7 @@ markers = [
 ]
 filterwarnings = [
     # Benign deprecation emitted inside opentelemetry (a transitive dep of
-    # fastmcp + pydocket), not our code. Remove once upstream updates.
+    # fastmcp), not our code. Remove once upstream updates.
     "ignore:SelectableGroups dict interface is deprecated:DeprecationWarning",
 ]
 

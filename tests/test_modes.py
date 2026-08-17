@@ -21,6 +21,8 @@ ESSENTIALS = {
     "compare_genomes",
     "build_prs_prompt",
     "plot_trait_panel",
+    "prs_job_status",
+    "list_prs_jobs",
 }
 
 EXTENDED_ONLY = {
@@ -103,16 +105,39 @@ async def test_tool_annotations_distinguish_analysis_from_writes(
 
 
 async def test_html_report_tools_require_url_in_description(essentials_client):
-    """LLMs must see an explicit html_url delivery rule on the tools they list."""
+    """LLMs must see an explicit html_link delivery rule on the tools they list."""
     from just_prs_mcp.tools.compute import _HTML_REPORT_DELIVERY
 
     tools = {tool.name: tool for tool in await essentials_client.list_tools()}
     for name in ("compute_prs_by_trait", "plot_trait_panel"):
         tool = tools[name]
-        assert tool.annotations and "html_url" in (tool.annotations.title or "")
+        assert tool.annotations and "html_link" in (tool.annotations.title or "")
         assert _HTML_REPORT_DELIVERY in (tool.description or "")
         schema = getattr(tool, "outputSchema", None) or getattr(tool, "output_schema", None) or {}
-        html_url = (schema.get("properties") or {}).get("html_url") or {}
-        description = html_url.get("description") or ""
-        assert "REQUIRED when set" in description
+        html_link = (schema.get("properties") or {}).get("html_link") or {}
+        description = html_link.get("description") or ""
+        assert "PRIMARY REPORT DELIVERY TARGET" in description
         assert "markdown link" in description
+
+
+async def test_compute_descriptions_make_normalization_optional(essentials_client):
+    """Raw VCF input must be clear enough that agents do not add a redundant tool call."""
+    tools = {tool.name: tool for tool in await essentials_client.list_tools()}
+    normalize_description = tools["normalize_vcf"].description or ""
+    assert "optional preprocessing" in normalize_description
+    assert "not a prerequisite" in normalize_description
+
+    for name in ("compute_prs", "compute_prs_batch", "compute_prs_by_trait"):
+        description = tools[name].description or ""
+        assert "raw" in description.lower() and "vcf" in description.lower()
+        assert "not" in description.lower()
+        assert "normaliz" in description.lower()
+
+
+async def test_tools_do_not_advertise_mcp_tasks(essentials_client, extended_client):
+    """Current clients treat tools as blocking tools/call; do not advertise Tasks."""
+    for client in (essentials_client, extended_client):
+        for tool in await client.list_tools():
+            execution = getattr(tool, "execution", None)
+            task_support = getattr(execution, "taskSupport", None) if execution else None
+            assert task_support in (None, "forbidden")

@@ -130,6 +130,7 @@ async def test_plot_trait_panel_overlays_two_genomes(essentials_client, tmp_path
     assert "Ask" in text
     assert "vega" in text.lower() or "vega-lite" in text.lower() or "Vega" in text
     assert plot.html_url is None
+    assert plot.html_link == html.resolve().as_uri()
 
 
 def test_public_base_url_from_bind_rewrites_wildcard() -> None:
@@ -141,7 +142,7 @@ def test_public_base_url_from_bind_rewrites_wildcard() -> None:
 
 def test_report_html_url_only_for_results_dir(tmp_path) -> None:
     from just_prs_mcp.settings import Settings
-    from just_prs_mcp.tools.compute import report_html_url, results_dir
+    from just_prs_mcp.tools.compute import report_html_link, report_html_url, results_dir
 
     settings = Settings(cache_dir=str(tmp_path), public_base_url="http://127.0.0.1:3011")
     inside = results_dir(settings) / "family.html"
@@ -151,6 +152,8 @@ def test_report_html_url_only_for_results_dir(tmp_path) -> None:
     assert report_html_url(settings, inside) == "http://127.0.0.1:3011/reports/family.html"
     assert report_html_url(settings, outside) is None
     assert report_html_url(Settings(cache_dir=str(tmp_path)), inside) is None
+    assert report_html_link(settings, inside) == "http://127.0.0.1:3011/reports/family.html"
+    assert report_html_link(Settings(cache_dir=str(tmp_path)), inside) == inside.resolve().as_uri()
 
 
 def test_safe_results_html_rejects_traversal(tmp_path) -> None:
@@ -174,6 +177,7 @@ async def test_plot_trait_panel_sets_html_url_on_http(make_client, tmp_path):
     async with make_client(settings=settings) as client:
         plot = (await client.call_tool("plot_trait_panel", {"result_paths": [str(p1)]})).data
     assert plot.html_url == f"http://127.0.0.1:3011/reports/{Path(plot.html_path).name}"
+    assert plot.html_link == plot.html_url
     assert Path(plot.html_path).is_file()
 
 

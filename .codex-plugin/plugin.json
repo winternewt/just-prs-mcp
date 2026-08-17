@@ -1,6 +1,6 @@
 {
   "name": "just-prs",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Local polygenic risk scoring, PGS Catalog search, quality assessment, and evidence-aware interpretation for Codex.",
   "author": {
     "name": "Anton Kulaga"
@@ -29,8 +29,8 @@
     "websiteURL": "https://github.com/dna-seq/just-prs-mcp",
     "defaultPrompt": [
       "Search the PGS Catalog for type 2 diabetes and explain which models are best supported.",
-      "Download Anton's public genome and compute a curated PRS for type 2 diabetes. Give me the HTML report and say which models agree.",
-      "Compare Anton and Livia on intelligence using the median of usable models, then open the overlay HTML report.",
+      "Download Anton's public genome and compute PRS for type 2 diabetes. Give me the HTML report and say which models agree.",
+      "Compare Anton and Livia on intelligence. Show all associated models, use the median, then open the overlay HTML report.",
       "Detect the build and ancestry of this VCF, then score coronary artery disease with superpopulation=auto."
     ],
     "brandColor": "#0B7285"

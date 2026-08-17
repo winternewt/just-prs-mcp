@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "just-prs",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Search 5,000+ polygenic scoring models from the PGS Catalog, normalize VCFs, compute polygenic risk scores for one or more genomes, and interpret percentiles and absolute risk — all locally, keeping genomic data on your machine.",
   "long_description": "An MCP server wrapping the just-prs library. Gives Claude Desktop access to the PGS Catalog for trait/score search, VCF normalization via Polars, single and batch PRS computation, by-trait scoring of one or more genomes, population percentiles, absolute-risk estimation, cross-genome comparison, reusable Ask-AI prompts, and just-prs HTML trait reports. Two public sample genomes are included for quick demos. Extended mode adds bulk downloads, reference-panel scoring, and HuggingFace upload.",
   "author": {

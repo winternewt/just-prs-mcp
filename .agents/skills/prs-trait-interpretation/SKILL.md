@@ -32,13 +32,14 @@ The canonical methodology is the server-side MCP prompt
    `recommended_reference_restoration`. Or pass `superpopulation="auto"` to
    `compute_prs_by_trait` to infer ancestry once per genome. Flag mismatches;
    never hide them.
-3. **Curated by-trait computation.** Always a list — one genome is fine:
-   `compute_prs_by_trait(trait_id, samples=["Anton=<path>"], profile="curated",
+3. **By-trait computation.** Always a list — one genome is fine:
+   `compute_prs_by_trait(trait_id, samples=["Anton=<path>"],
    superpopulation=<ancestry or "auto">)`. Several genomes:
    `samples=["Anton=<path>", "Livia=<path>"]`. `interpret` defaults to True.
+   `profile` defaults to `"all"` (every associated score). Pass
+   `profile="curated"` only if the user asks for a shortlist.
    `reference_restoration` defaults to `"auto"` (recovers absent-hom-ref
    coverage on WGS/array). Read each report's `filter_summary` / `n_filtered`.
-   Use `profile="all"` only if explicitly asked.
 4. **Compare when there are 2+ genomes.** Pass the returned `result_paths` to
    `compare_genomes`. The headline number is the **median** in-scope percentile.
    Do not declare a winner until you know whether a high percentile is favorable
@@ -63,6 +64,11 @@ origin `/reports/<file>`, no extra config), your reply MUST include that
 exact URL as a markdown link and tell the user to open it. Do not skip the
 link. If only **`html_path`** is set (stdio), tell the user to open the
 file. Never paste the HTML.
+
+`compute_prs_by_trait` returns a `PRSJob`. If `status` is `queued` or
+`running`, poll `prs_job_status(job_id, wait_seconds=25)` until `done` or
+`failed`. Do not start a second identical compute. When `done`, read
+`html_link` and `result` (`result_paths`, `reports`).
 
 ## Write-up
 

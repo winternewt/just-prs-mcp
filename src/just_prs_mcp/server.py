@@ -18,12 +18,21 @@ from __future__ import annotations
 
 import signal
 import sys
+from typing import Any
 
 import typer
+from anyio import Semaphore
 from fastmcp import FastMCP
 
 from just_prs_mcp import __version__
-from just_prs_mcp.logging_setup import get_logger, setup_logging
+from just_prs_mcp.jobs import JobStore
+from just_prs_mcp.logging_setup import (
+    ScoringWorkloadMiddleware,
+    ToolCallLogMiddleware,
+    get_logger,
+    resolve_log_file,
+    setup_logging,
+)
 from just_prs_mcp.settings import Mode, Settings
 from just_prs_mcp.tools.catalog import register_catalog
 from just_prs_mcp.tools.compute import register_compute
@@ -42,9 +51,18 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
     settings = settings or Settings()
     resolved_mode: Mode = mode or settings.mode
     setup_logging(settings)
+    slots = Semaphore(settings.max_concurrent_scoring_jobs)
+    jobs = JobStore(settings, slots)
+    log_path = resolve_log_file(settings)
+    if log_path is not None:
+        log.info("Server log file: %s", log_path)
 
     mcp = FastMCP(
         name=f"just-prs MCP v{__version__}",
+        middleware=[
+            ToolCallLogMiddleware(),
+            ScoringWorkloadMiddleware(settings.max_concurrent_scoring_jobs, slots),
+        ],
         instructions=(
             "An MCP server for polygenic risk scores, wrapping the just-prs library "
             "and the PGS Catalog. Essentials (catalog search/lookup, VCF "
@@ -57,12 +75,18 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "prevalence-prior inspection, multi-method absolute risk, and "
             "reference-panel / pgen scoring (the last needs the optional pgenlib "
             "dependency on Linux/WSL). Computation tools take local file paths "
-            "(VCF / normalized Parquet) on the server's filesystem.\n\n"
+            "(VCF / normalized Parquet) on the server's filesystem. **Pass a raw "
+            "VCF directly to a compute tool; `normalize_vcf` is an optional "
+            "explicit preprocessing step, not a prerequisite.** Multi-score tools "
+            "transparently create/reuse a collision-safe normalized cache. If a "
+            "reusable normalized Parquet already exists, `list_genomes` exposes "
+            "its path.\n\n"
             "## Tool modes (essentials vs extended)\n"
             "The default 'essentials' surface covers the whole common workflow: "
             "catalog search/lookup, VCF normalization, single/batch/by-trait PRS, "
-            "percentile / absolute-risk / quality analysis, the curated by-trait "
-            "report (`samples` is always a list of 1+ genomes), `compare_genomes`, "
+            "percentile / absolute-risk / quality analysis, the by-trait "
+            "report (`samples` is always a list of 1+ genomes; `profile` defaults "
+            "to `all`), `compare_genomes`, "
             "`build_prs_prompt`, panel plotting, and public sample-genome download. "
             "**Switch to "
             "extended mode** (`PRS_MCP_MODE=extended` env var, or `--mode extended` "
@@ -90,6 +114,14 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "should run the server locally (stdio) against their own filesystem. "
             "Enumerate already-cached server paths via `list_genomes` / "
             "`resource://prs/genomes`.\n\n"
+            "## Long-running tool safety\n"
+            "Scoring, normalization, and sample-genome download return a `PRSJob` "
+            "immediately. If `status` is `running`, poll `prs_job_status(job_id, "
+            "wait_seconds=25)` until `done` or `failed`. Do not start a second "
+            "identical compute; the server reuses the in-flight job. When `done`, "
+            "read `html_link` and `result`. Native work is serialized "
+            "(`PRS_MCP_MAX_CONCURRENT_SCORING_JOBS=1`) and isolated in a child "
+            "process (`PRS_MCP_ISOLATE_NATIVE_SCORING=true`).\n\n"
             "## Methodology\n"
             "Percentiles are computed by scoring the 1000 Genomes Project phase 3 "
             "reference panel (2,504 individuals, 5 superpopulations: AFR, AMR, EAS, "
@@ -133,11 +165,10 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
             "`result_paths`. Do not declare a winner until you know whether a high "
             "percentile is favorable.\n"
             "- Trait HTML reports: `compute_prs_by_trait` and `plot_trait_panel` "
-            "return `html_url` on Streamable HTTP (same origin, `/reports/<file>`, "
-            "no extra config) or `html_path` on stdio. REQUIRED: if `html_url` is "
-            "set, quote that exact URL as a markdown link and tell the user to "
-            "open it. Do not skip the link. Do not fetch or paste the HTML. If "
-            "only `html_path` is set, tell the user to open that file.\n"
+            "return `html_link` as the primary delivery target (HTTP URL on "
+            "Streamable HTTP; local `file://` URI on stdio). REQUIRED: quote that "
+            "exact target as a markdown link and tell the user to open the "
+            "interactive report. Do not skip, fetch, or paste the HTML.\n"
             "- Always cite the PGS ID and link to the PGS Catalog page "
             "(https://www.pgscatalog.org/score/{pgs_id}/) so the user can verify.\n"
             "- Target audience is citizen scientists — prioritize clarity and honesty "
@@ -166,7 +197,7 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
     )
 
     register_catalog(mcp, settings)
-    register_compute(mcp, settings)
+    register_compute(mcp, settings, jobs)
     if resolved_mode == "extended":
         register_extended(mcp, settings)
         register_reference(mcp, settings)
@@ -175,9 +206,19 @@ def build_server(mode: Mode | None = None, settings: Settings | None = None) -> 
     return mcp
 
 
-# Module-level instance for `fastmcp run` / `fastmcp dev` / Smithery discovery.
-# Safe to import: no key required, no network calls at import time.
-mcp = build_server()
+# Lazy module-level instance for `fastmcp run` / `fastmcp.json` discovery.
+# Do NOT build at import: `just-prs-mcp stdio` would construct the server twice
+# and Cursor's stdio handshake is short.
+_mcp: FastMCP | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _mcp
+    if name == "mcp":
+        if _mcp is None:
+            _mcp = build_server()
+        return _mcp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +257,7 @@ def run_with_graceful_shutdown(server: FastMCP, **run_kwargs) -> None:
     handler = GracefulShutdownHandler()
     try:
         handler.register_handlers()
+        run_kwargs.setdefault("show_banner", False)
         log.info("Starting server: %s", run_kwargs or "stdio")
         server.run(**run_kwargs)
     except KeyboardInterrupt:
@@ -248,7 +290,13 @@ def _run(transport: str, mode: str | None, host: str | None, port: int | None) -
         kwargs["port"] = bind_port
         if not settings.public_base_url:
             settings.public_base_url = public_base_url_from_bind(bind_host, bind_port)
+        mcp_url = f"{settings.public_base_url}/mcp"
+        print(f"MCP URL: {mcp_url}", file=sys.stderr)
+        print(f"Trait HTML reports: {settings.public_base_url}/reports/<file>", file=sys.stderr)
         log.info("Trait HTML reports: %s/reports/<file>", settings.public_base_url)
+    log_path = resolve_log_file(settings)
+    if log_path is not None and transport != "stdio":
+        print(f"Log file: {log_path}", file=sys.stderr)
     server = build_server(mode=mode, settings=settings)  # type: ignore[arg-type]
     run_with_graceful_shutdown(server, **kwargs)
 

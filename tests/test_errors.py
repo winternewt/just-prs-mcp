@@ -33,6 +33,34 @@ async def test_compute_prs_by_trait_missing_sample(essentials_client):
         )
 
 
+async def test_compute_prs_by_trait_rejects_bad_workload_parameters(essentials_client, tmp_path):
+    vcf = tmp_path / "sample.vcf"
+    vcf.write_text("##fileformat=VCFv4.2\n")
+
+    with pytest.raises(Exception, match="limit must be at least 1"):
+        await essentials_client.call_tool(
+            "compute_prs_by_trait",
+            {"trait_id": "EFO_0001645", "samples": [str(vcf)], "limit": -1},
+        )
+    with pytest.raises(Exception, match="superpopulation must be"):
+        await essentials_client.call_tool(
+            "compute_prs_by_trait",
+            {
+                "trait_id": "EFO_0001645",
+                "samples": [str(vcf)],
+                "superpopulation": "nonsense",
+            },
+        )
+    with pytest.raises(Exception, match="Duplicate sample path"):
+        await essentials_client.call_tool(
+            "compute_prs_by_trait",
+            {
+                "trait_id": "EFO_0001645",
+                "samples": [f"one={vcf}", f"two={vcf}"],
+            },
+        )
+
+
 async def test_normalize_vcf_missing_file(essentials_client):
     with pytest.raises(ToolError):
         await essentials_client.call_tool("normalize_vcf", {"vcf_path": "/no/such/file.vcf.gz"})

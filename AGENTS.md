@@ -8,8 +8,7 @@ in this repository. Humans: see `README.md`.
 An MCP server wrapping the **just-prs** library (PGS Catalog + polygenic risk
 score computation). Built on **uv + FastMCP**. It started life as a generic
 FastMCP template; the cake demo has been replaced with real PRS tools, but the
-template's patterns (mode gating, background tasks, structured I/O, in-memory
-tests) are kept.
+template's patterns (mode gating, structured I/O, in-memory tests) are kept.
 
 ## Pre-configured Test Genomes
 
@@ -25,10 +24,15 @@ For testing, benchmarking, or demonstration purposes, two public whole-genome se
 ### Quick Play for Agents:
 If you are asked to demonstrate or test any PRS computation or VCF normalization, you can download and use these genomes automatically:
 1. Call `download_sample_genome(sample="anton")` or `download_sample_genome(sample="livia")`.
-2. The tool runs as a background task. It **auto-normalizes by default** (`auto_normalize=True`), so on success `data` carries both `path` (raw VCF) and `normalized_path` (compute-ready Parquet) — no separate `normalize_vcf` call needed. Pass `auto_normalize=False` for the raw VCF only.
-3. Pass `data["normalized_path"]` to `compute_prs` / `compute_prs_batch` (as `genotypes_path`), or to `compute_prs_by_trait` as `samples=["Label=<normalized_path>"]` (one genome is a one-element list).
+2. The download can take several minutes. It **auto-normalizes by default** (`auto_normalize=True`), so on success `data` carries both `path` (raw VCF) and `normalized_path` (reusable Parquet). Pass `auto_normalize=False` for the raw VCF only.
+3. Compute tools accept `data["path"]` directly. The normalized path is only an optional fast path for repeated reuse: pass it to `compute_prs` / `compute_prs_batch` (as `genotypes_path`), or to `compute_prs_by_trait` as `samples=["Label=<normalized_path>"]` (one genome is a one-element list).
 
-Both the download and the normalization are idempotent (size-matched VCF / existing Parquet are reused; `reused_cache` / `normalized_reused` flag the hit). A user's own **local** VCF still needs an explicit `normalize_vcf` call — only the sample-download path folds it in.
+Both the download and the normalization are idempotent (size-matched VCF / existing Parquet are reused; `reused_cache` / `normalized_reused` flag the hit). A user's own **local** VCF does **not** need an explicit `normalize_vcf` call: pass it directly to compute. Use `normalize_vcf` only when deliberately creating a reusable Parquet or applying custom normalization filters; check `list_genomes` first for an existing cached Parquet.
+Multi-score tools transparently prepare/reuse that cache by default
+(`PRS_MCP_AUTO_CACHE_VCF_FOR_BATCH=true`). Arbitrary local VCF cache names include
+a hash of the resolved source path, so same-basename files from different
+families cannot collide. Reuse requires readable Parquet at least as new as the
+VCF; custom filter configurations get distinct suffixed cache paths.
 
 ## Commands (prefer these)
 
@@ -91,13 +95,15 @@ call and returns a friendly `OpResult(success=False)` if none is set.
     `vcf_metainfo` (WGS/array/gVCF + genome-build detection paired with population/
     ancestry inference; recommends `reference_restoration` + `superpopulation`),
     `compute_prs`, `compute_prs_batch`, `compute_prs_by_trait` (`samples` is always
-    a 1+ list; curated by default; `profile`/`min_match_rate`/`min_auroc`/`build`/
+    a 1+ list; `profile="all"` by default; `profile`/`min_match_rate`/`min_auroc`/`build`/
     `ancestry` filters). All three compute tools take `reference_restoration`
     (default `"auto"` — detection-driven absent-hom-ref recovery, F15/F22) +
     `genotype_input_mode`; `compute_prs_by_trait` also accepts
     `superpopulation="auto"` (infer once per genome, F19). Then
     `percentile`, `absolute_risk`, `assess_quality`, `compare_genomes`,
-    `build_prs_prompt`, `plot_trait_panel`. Prompts: `compute_prs_for_trait`,
+    `build_prs_prompt`, `plot_trait_panel`, `prs_job_status`, `list_prs_jobs`.
+    Long scoring/download tools return a `PRSJob`; poll `prs_job_status`.
+    Prompts: `compute_prs_for_trait`,
     `interpret_prs_for_trait`, `interpret_prs_result`, `interpret_trait_results`.
 - **Extended only (`PRS_MCP_MODE=extended` / `--mode extended`):**
   - `tools/extended.py`: `normalize_array`, `download_scoring_file`,
@@ -119,9 +125,13 @@ client→server VCF upload/fetch tool — see dogfooding F24 (privacy/compliance
    (`readOnlyHint`/`idempotentHint`/`openWorldHint`).
 3. Return a Pydantic model (from `models.py`, or a reused just-prs model) for
    structured output.
-4. Long-running work → `task=True` + `ctx: Context`, run blocking just-prs calls
-   via `from anyio.to_thread import run_sync`, and report progress with
-   `await ctx.info(...)` / `ctx.report_progress(...)`.
+4. Long essentials work (`compute_prs_by_trait`, `compute_prs_batch`,
+   `normalize_vcf`, `download_sample_genome`) → return a `PRSJob` via
+   `jobs.submit` and let the agent poll `prs_job_status`. Cheap validation
+   (missing file, bad `limit` / `superpopulation`) still `raise ToolError`
+   in the request. Do **not** mark tools `task=True`. Isolated native work
+   goes through `native_worker.run_native_workload`; remaining blocking
+   native tools keep `_run_sync_with_heartbeat`.
 5. Construct just-prs objects via the `client` helpers, not directly.
 6. Add a test in `tests/` using the in-memory client.
 
@@ -132,7 +142,30 @@ client→server VCF upload/fetch tool — see dogfooding F24 (privacy/compliance
   useful payloads (download outcomes, missing credential, optional dep absent)
   → return `OpResult(success=False)` (or a clear `ToolError` for `pgenlib`).
 - Server-side logs use stdlib `logging` and **must** go to stderr
-  (`logging_setup.py`); client-facing messages use `ctx.info`/`ctx.report_progress`.
+  (`logging_setup.py`) so stdio JSON-RPC stays clean. A rotating file log is
+  also written to `<cache>/logs/mcp.log` (override `PRS_MCP_LOG_FILE`, or
+  `off` to disable). `ToolCallLogMiddleware` records `tool start` / `tool done`
+  / `tool crash` with a traceback. Client-facing messages use
+  `ctx.info`/`ctx.report_progress`.
+- Long scoring/download tools return a `PRSJob` immediately. Poll
+  `prs_job_status(job_id, wait_seconds=25)` until `done`/`failed`. Identical
+  in-flight args reuse the same job. `JobStore` and
+  `ScoringWorkloadMiddleware` share one semaphore
+  (`PRS_MCP_MAX_CONCURRENT_SCORING_JOBS=1`).
+- VCF normalization and multi-score DuckDB/Polars work run in a one-shot
+  `python -m just_prs_mcp.native_worker` subprocess by default
+  (`PRS_MCP_ISOLATE_NATIVE_SCORING=true`). The child writes a typed JSON
+  envelope and the parent captures stderr into `<cache>/logs/mcp.log`.
+  Failures are classified as `exception` (structured Python), `protocol`
+  (missing/malformed result), `signal` (native/abort), or `timeout`.
+  Recursively bisect a PGS batch only on a confirmed `signal` scoring exit;
+  other classes return one actionable error for the whole span. A native
+  SIGSEGV must fail that genome batch and leave the MCP transport alive;
+  tests may disable isolation to keep monkeypatched fake catalogs in-process.
+- Trait report tools return `html_link` as the primary delivery field (HTTP URL
+  or local `file://` URI). User-facing replies must include it as a Markdown link
+  and tell the user to open the interactive report. HTML-generation failure is
+  optional-output failure: preserve the score/JSON results and return `html_error`.
 - Pin to the **installed** just-prs API (currently >=0.9.0) — verify signatures
   against the installed wheel, not an unpublished source tree (they can diverge
   under the same version number). E.g. `PRSCatalog.compute_prs_batch` returns a
@@ -150,19 +183,40 @@ round-trip `@pytest.mark.network`.
 
 Agno natural-query tests live in `tests/test_agent.py` (`@pytest.mark.integration`).
 They drive the real MCP tool surface through an LLM — never wrap `just-prs`
-directly. Catalog-only: `uv run pytest tests/test_agent.py -m "integration and not slow"`.
+directly. Queries must be **user-voice** (what a citizen scientist would type).
+Do not script tool names, argument lists, or poll instructions in the prompt —
+those belong in agent instructions. A pass means the agent resolved the
+question: a usable answer plus the expected tool calls.
+Catalog-only: `uv run pytest tests/test_agent.py -m "integration and not slow"`.
 Full two-genome scoring: add `and slow` (needs `PRS_MCP_AGENT_API_KEY` + network).
-Assert both the reply **and** the tool calls (`samples` / `result_paths` lists).
+`test_agent_compares_intelligence_via_stdio` is the Cursor-path check: Agno
+spawns `just-prs-mcp stdio` (isolation on, `PRSJob` poll) instead of in-memory
+FastMCP. It must finish through `compute_prs_by_trait` → polling →
+`compare_genomes`. Deterministic worker coverage lives in
+`tests/test_dogfooding_fixes.py` (real subprocess success/exception/stderr/
+signal, crash bisection, and stdio crash-survival).
 
-## Background tasks
+## Long-running tools
 
-Slow tools (`normalize_vcf`, `download_sample_genome`, `compute_prs_batch`,
-`compute_prs_by_trait`, the download tools, reference scoring) are real MCP
-background tasks
-(`@mcp.tool(task=True)`). Some clients expose the task id and polling directly;
-others transparently collapse that handshake and return the final result inline.
-Powered by the `fastmcp[tasks]` extra; default backend is in-memory (`memory://` —
-no Redis). Set `FASTMCP_DOCKET_URL=redis://...` for distributed/persistent tasks.
+Cursor (and other current MCP clients) apply a hard deadline to a single
+`tools/call`. Heartbeats do not reset that deadline. The essentials tools that
+can run for minutes therefore return a `PRSJob` immediately:
+
+- `compute_prs_by_trait`, `compute_prs_batch`, `normalize_vcf`,
+  `download_sample_genome`
+
+Poll with `prs_job_status(job_id, wait_seconds=25)` until `done` or `failed`.
+`wait_seconds` keeps one poll under typical client timeouts. When `done`,
+read `html_link` and `result` (the original payload). Do not start a second
+identical compute — the server reuses the in-flight job. `list_prs_jobs`
+recovers a `job_id` after a client timeout.
+
+A 2-second grace window (`PRS_MCP_JOB_GRACE_SECONDS`) lets fast jobs finish
+inside the submitting call so unit tests still see `status=done`.
+
+Extended/reference tools and single-score `compute_prs` still block
+`tools/call`. Do not advertise `task=True`. Native work stays isolated
+(`PRS_MCP_ISOLATE_NATIVE_SCORING=true`) and serialized.
 
 ## Known issues & deferred fixes
 

@@ -80,20 +80,21 @@ with a longer list. `compute_prs_by_trait` interprets percentiles by default.
 ```text
 "Search the PGS Catalog for type 2 diabetes and explain which models are best supported."
 
-"Download Anton's public genome and compute a curated PRS for type 2 diabetes.
+"Download Anton's public genome and compute PRS for type 2 diabetes.
 Give me the HTML report link and say which models agree."
 
 "What's Livia's genetic predisposition for venous thromboembolism? Include
 absolute risk, not just a percentile."
 
-"Compare Anton and Livia on intelligence. Use the median of usable models,
-check whether a high percentile is favorable, and open the overlay HTML report."
+"Compare Anton and Livia on intelligence. Show all associated models,
+use the median, check whether a high percentile is favorable, and open
+the overlay HTML report."
 
 "Detect the build and ancestry of this VCF, then score coronary artery disease
 with superpopulation=auto."
 
-"Normalize ~/data/me.vcf.gz, list cached genomes, and compute BMI PRS for
-samples=['Me=<normalized parquet>']."
+"Compute BMI PRS directly from ~/data/me.vcf.gz. Do not normalize it first;
+if list_genomes already has a cached Parquet for this genome, reuse that path."
 
 "I already have result JSON from a previous run — plot the trait panel and
 build the Ask-AI write-up from those result_paths."
@@ -101,10 +102,10 @@ build the Ask-AI write-up from those result_paths."
 "Score this genome against PGS000337 only, then give the percentile and quality."
 ```
 
-Over **stdio**, the client should tell you to open `html_path`. Over
-**Streamable HTTP** (`just-prs-mcp http`), the same page is at `html_url`
-(`GET /reports/<file>` on the MCP origin — no extra config). The model must
-quote that URL; it must not paste the HTML.
+The tool always returns `html_link`: an HTTP URL over **Streamable HTTP**
+(`GET /reports/<file>` on the MCP origin) or a `file://` URI over local
+**stdio**. The model must quote that exact target as a markdown link and tell
+the user to open the interactive report; it must not fetch or paste the HTML.
 
 The client chooses the tools and keeps the provenance (PGS IDs, match rates,
 quality, ancestry). You can also call every tool from your own MCP application.
@@ -127,7 +128,7 @@ claude mcp list
 Use a pinned version in reproducible research environments:
 
 ```bash
-claude mcp add just-prs -- uvx just-prs-mcp@0.4.0 stdio
+claude mcp add just-prs -- uvx just-prs-mcp@0.5.0 stdio
 ```
 
 For the MCP server plus the bundled trait-interpretation skill, use the
@@ -149,6 +150,11 @@ Add to `.cursor/mcp.json` (project) or your user MCP config
   }
 }
 ```
+
+From a checkout, `uv run just-prs-mcp stdio` is the same server. File log:
+`<cache>/logs/mcp.log`. HTTP (`just-prs-mcp http`, then
+`"url": "http://127.0.0.1:3011/mcp"`) is optional if you want a process that
+outlives the Cursor session.
 
 ### Codex
 
@@ -325,7 +331,7 @@ Two public WGS datasets from
 | Livia Zaharia | [19487816](https://zenodo.org/records/19487816) | `SIMHIFQTILQ.hard-filtered.vcf.gz` | ~349 MB | CC-BY-4.0 | `sample="livia"` |
 
 ```
-"Download Anton's sample genome, normalize it, and compute the PRS for type 2 diabetes."
+"Download Anton's sample genome and compute the PRS for type 2 diabetes."
 ```
 
 Typical tool chain: `download_sample_genome` → (auto-normalize) →
@@ -345,32 +351,34 @@ a two-person comparison.
 | `search_traits` | REST trait search with synonym retry |
 | `trait_info` | Trait by EFO / MONDO ID + associated PGS IDs |
 | `list_genomes` | Inventory of downloaded and normalized genomes in the cache |
-| `download_sample_genome` | Fetch a public sample WGS VCF from Zenodo (background task; auto-normalizes by default) |
-| `normalize_vcf` | VCF → genotype Parquet (background task) |
+| `download_sample_genome` | Fetch a public sample WGS VCF from Zenodo (auto-normalizes by default; can take several minutes) |
+| `normalize_vcf` | Optional VCF → reusable genotype Parquet preprocessing; never required before compute |
 | `vcf_metainfo` | Detect build, WGS/array/gVCF, and inferred ancestry; recommends restoration + superpopulation |
 | `compute_prs` | Score one genome against one PGS model (`reference_restoration="auto"`) |
-| `compute_prs_batch` | Score one genome against many PGS models (background task) |
-| `compute_prs_by_trait` | Score a trait for 1+ genomes (`samples=["Label=path", ...]`); percentiles on by default; auto-saves JSON + HTML |
+| `compute_prs_batch` | Score one genome against many PGS models |
+| `compute_prs_by_trait` | Score raw VCFs or Parquets for 1+ genomes (`samples=["Label=path", ...]`); `profile="all"` by default (`curated` is the shortlist); returns a `PRSJob` |
+| `prs_job_status` | Poll a long scoring/download job (`wait_seconds=25`) until `done` / `failed` |
+| `list_prs_jobs` | Recover a `job_id` after a client timeout |
 | `percentile` | Population percentile (reference panel / theoretical / AUROC fallback) |
 | `absolute_risk` | Absolute disease risk from a PRS z-score + prevalence |
 | `assess_quality` | Quality label + interpretation (pure logic, no I/O) |
 | `compare_genomes` | Cross-genome comparison + optional just-prs LLM prompt |
 | `build_prs_prompt` | Reusable `prs prompt` / Ask-AI text from saved reports (one or many genomes) |
-| `plot_trait_panel` | just-prs trait HTML report; HTTP auto-serves `html_url` at `/reports/<file>` (no extra config); stdio uses `html_path` |
+| `plot_trait_panel` | just-prs trait HTML report; always returns `html_link` (HTTP URL or local `file://` URI) |
 
 ### Extended (opt-in via `--mode extended`)
 
 | Tool | Description |
 |------|-------------|
-| `normalize_array` | 23andMe / AncestryDNA → Parquet (background task) |
+| `normalize_array` | 23andMe / AncestryDNA → Parquet |
 | `download_scoring_file` | One harmonized scoring file from EBI FTP |
 | `list_pgs_ids` | All PGS IDs on EBI FTP |
-| `download_all_metadata` | All metadata sheets as Parquet (background task) |
-| `bulk_download_scores` | Many/all scoring files (background task) |
+| `download_all_metadata` | All metadata sheets as Parquet |
+| `bulk_download_scores` | Many/all scoring files |
 | `prevalence_info` | Population prevalence priors for a score or trait |
 | `absolute_risk_bundle` | Multi-method absolute-risk estimation |
 | `push_catalog_to_hf` | Upload cleaned catalog to HuggingFace (needs token) |
-| `download_reference_panel` | Fetch 1000G / HGDP+1kGP panel (background task) |
+| `download_reference_panel` | Fetch 1000G / HGDP+1kGP panel |
 | `reference_score` / `reference_score_batch` | Score against a reference panel (needs `pgenlib`) |
 | `pgen_read_pvar` / `pgen_read_psam` / `pgen_score` | PLINK2 binary ops (needs `pgenlib`) |
 
@@ -382,7 +390,7 @@ a two-person comparison.
 
 | Prompt | Description |
 |--------|-------------|
-| `compute_prs_for_trait` | Step-by-step: search → normalize → score one or more genomes → interpret |
+| `compute_prs_for_trait` | Step-by-step: search → score raw VCF/Parquet inputs directly → interpret |
 | `interpret_prs_for_trait` | End-to-end trait read (optional multi-genome compare) |
 | `interpret_prs_result` | Interpret a single PGS result (prefer `build_prs_prompt` when you have a report) |
 | `interpret_trait_results` | Interpret combined results across models / people |
@@ -396,13 +404,13 @@ a two-person comparison.
 
 ```
 1. search_traits("venous thromboembolism")     → trait ID (e.g. EFO_0001645)
-2. download_sample_genome(sample="anton")       → VCF (+ normalized Parquet)
-3. vcf_metainfo(genotypes_path=...)             → optional: build + ancestry
-4. compute_prs_by_trait(trait_id, samples=["Anton=<parquet>"],
+2. download_sample_genome(sample="anton")       → VCF (+ optional cached Parquet)
+3. vcf_metainfo(vcf_path=...)                    → optional: build + ancestry
+4. compute_prs_by_trait(trait_id, samples=["Anton=<raw VCF path>"],
      superpopulation="auto")                    → TraitPRSReports
 5. absolute_risk / assess_quality               → as needed
 6. build_prs_prompt(result_paths=...)           → reusable LLM write-up
-7. plot_trait_panel(result_paths=...)           → html_url (HTTP) or html_path (stdio)
+7. plot_trait_panel(result_paths=...)           → html_link (HTTP or file://)
 ```
 
 Same tools for a two-person (or family) comparison — `samples` and
@@ -411,17 +419,29 @@ Same tools for a two-person (or family) comparison — `samples` and
 ```
 2. download_sample_genome("anton"); download_sample_genome("livia")
 3. compute_prs_by_trait(trait_id,
-     samples=["Anton=<anton parquet>", "Livia=<livia parquet>"],
+     samples=["Anton=<anton VCF>", "Livia=<livia VCF>"],
      superpopulation="auto")
 4. compare_genomes(result_paths=...)            → 2+ genomes (median, not "best")
 5. build_prs_prompt(result_paths=...)           → comparison-first prompt
-6. plot_trait_panel(result_paths=...)           → overlay HTML (or html_url from step 3)
+6. plot_trait_panel(result_paths=...)           → overlay HTML (or html_link from step 3)
 ```
 
-`compute_prs_by_trait` returns `TraitPRSReports` (`reports`, `result_paths`,
-`sample_labels`, `html_path` / `html_url`). One genome is `n_samples=1`.
+`compute_prs_by_trait` returns a `PRSJob` immediately. Poll
+`prs_job_status(job_id, wait_seconds=25)` until `done`. Then `result` is
+`TraitPRSReports` (`reports`, `result_paths`, `sample_labels`, `html_link`,
+plus transport-specific `html_path` / `html_url`). The job also copies
+`html_link` onto the top-level record. One genome is `n_samples=1`.
 There is no `vcf_path` argument — always `samples`. `interpret` defaults to
-`True`; pass `interpret=False` only for raw scores.
+`True`; `profile` defaults to `all` (every associated score). Pass
+`profile="curated"` only for the shortlist. Pass `interpret=False` only for
+raw scores.
+
+Raw VCF input is first-class: do not call `normalize_vcf` as a prerequisite.
+Normalization is only an optional optimization for intentional repeated reuse.
+If a normalized Parquet already exists, `list_genomes` exposes it.
+`normalize_vcf`, `download_sample_genome`, and `compute_prs_batch` are the
+same job+poll pattern. Do not start a second identical compute after a
+timeout — call `prs_job_status` or `list_prs_jobs` instead.
 
 ## Modes
 
@@ -448,7 +468,12 @@ All settings are optional. See [`.env.example`](./.env.example) and
 | `PRS_MCP_TRANSPORT` | `stdio` / `http` / `sse` |
 | `PRS_MCP_HOST` / `PRS_MCP_PORT` | Bind address for HTTP/SSE (default `127.0.0.1:3011`) |
 | `PRS_MCP_PUBLIC_BASE_URL` | Optional public origin for trait HTML (`/reports/<file>`). `http`/`sse` fill this from the bind address; set only behind a reverse proxy. |
+| `PRS_MCP_AUTO_CACHE_VCF_FOR_BATCH` | Transparently normalize/cache raw VCFs once for multi-score tools (default `true`) |
+| `PRS_MCP_ISOLATE_NATIVE_SCORING` | Run VCF normalization and multi-score DuckDB/Polars work in `python -m just_prs_mcp.native_worker` so a native crash does not kill MCP (default `true`). Worker failures are classified as `exception` / `protocol` / `signal` / `timeout`; only a confirmed native/signal scoring exit bisects the PGS batch. Stderr lands in `<cache>/logs/mcp.log`. |
+| `PRS_MCP_MAX_CONCURRENT_SCORING_JOBS` | Native genomic workloads allowed per server process (default `1`; job tools and remaining blocking native tools share this slot) |
+| `PRS_MCP_JOB_GRACE_SECONDS` | How long a submitting `tools/call` waits for a fast job before returning `running` (default `2`) |
 | `PRS_MCP_LOG_LEVEL` | Logging level (`info` by default) |
+| `PRS_MCP_LOG_FILE` | Rotating file log (default `<cache>/logs/mcp.log`). Set `off` to disable. |
 
 ## Methodology
 
@@ -535,8 +560,10 @@ src/just_prs_mcp/
   settings.py        pydantic-settings (PRS_MCP_*), safe defaults
   client.py          shared PRSCatalog / REST-client construction + adapters
   models.py          Pydantic tool I/O models (+ reused just-prs models)
+  jobs.py            PRSJob store, submit/poll, scoring semaphore
+  native_worker.py   isolated native scoring / normalize subprocess
   plugin_package.py  minimal Claude plugin ZIP builder
-  logging_setup.py   stdlib logging → stderr
+  logging_setup.py   stdlib logging → stderr + `<cache>/logs/mcp.log`
   tools/
     catalog.py         essentials — PGS Catalog search and lookup
     compute.py         essentials — normalize, compute, compare, prompts

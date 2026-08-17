@@ -1,8 +1,11 @@
-"""Agentic integration tests — an LLM agent drives MCP tools end-to-end.
+"""Agentic integration tests — an LLM resolves user questions via MCP tools.
 
-Each test fires a natural-language query through Agno's MCP client, connected
-to an in-memory just-prs MCP server. This covers registered schemas, tool
-annotations, and handlers rather than direct Python wrappers around just-prs.
+Each test sends a citizen-scientist question (not a tool script) through Agno
+to the just-prs MCP server. Most turns use in-memory FastMCP. The Cursor-path
+test spawns ``just-prs-mcp stdio`` so jobs and native isolation match a real
+client. A pass means the agent both called the right tools and wrote an answer
+a user could use. Scripting tool names, argument lists, or poll instructions
+in the query is not a valid test.
 
 Requirements:
 - ``uv sync --dev`` (installs agno + model backend).
@@ -10,20 +13,25 @@ Requirements:
 - Network access to the PGS Catalog REST API and (for the heavy tests) Zenodo.
 
 Run:
-    uv run pytest tests/test_agent.py -m integration
+    uv run pytest tests/test_agent.py -m "integration and not slow"
     uv run pytest tests/test_agent.py -m "integration and slow"
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
 
-from just_prs_mcp.agent import get_agent_api_key, run_agent_turn
+from just_prs_mcp.agent import get_agent_api_key, run_agent_turn, run_agent_turn_stdio
 from just_prs_mcp.settings import Settings
 
 pytestmark = pytest.mark.integration
+
+_TRAIT_ID = re.compile(r"\b(?:EFO|MONDO|HP|OBA)_\d+\b", re.IGNORECASE)
+_REPORT_LINK = re.compile(r"\[.+\]\((?:file://|https?://)[^)]+\)")
+_NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
 
 
 @pytest.fixture(scope="session")
@@ -45,70 +53,83 @@ def _require_tools(turn: Any, *names: str) -> None:
     assert not missing, f"Agent did not call {missing}; called {turn.tool_names}"
 
 
+def _require_answer(turn: Any, *, min_chars: int = 80) -> str:
+    text = (turn.content or "").strip()
+    assert text, "Agent returned an empty reply"
+    assert len(text) >= min_chars, f"Reply is too short to be a user answer: {text!r}"
+    return text
+
+
 # ------------------------------------------------------------------
 # Lightweight tests (catalog/REST only — no genome files needed)
 # ------------------------------------------------------------------
 
 
 def test_agent_searches_traits(agent_settings: Settings) -> None:
-    """Agent can discover trait IDs from a natural-language query."""
+    """A user asking about intelligence PRS gets real catalog trait IDs back."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "What PGS Catalog traits are available for intelligence? "
-        "List the trait IDs and their labels.",
+        "What polygenic risk scores are there for intelligence? "
+        "I want the trait names and catalog IDs.",
         agent_settings,
     )
 
     _require_tools(turn, "search_traits")
-    assert "intelligence" in turn.content.lower() or "cognitive" in turn.content.lower()
+    reply = _require_answer(turn)
+    lower = reply.lower()
+    assert "intelligence" in lower or "cognitive" in lower
+    assert _TRAIT_ID.search(reply), f"Expected an ontology trait ID in the answer: {reply}"
 
 
 def test_agent_looks_up_score(agent_settings: Settings) -> None:
-    """Agent can retrieve metadata for a specific PGS ID."""
+    """A user asking about one PGS ID gets the measured trait, not just the ID."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "What trait does PGS000001 measure? Give me its name and how many variants it has.",
+        "What does PGS000001 actually measure, and how big is that model?",
         agent_settings,
     )
 
     _require_tools(turn, "score_info")
-    assert "PGS000001" in turn.content
+    reply = _require_answer(turn)
+    assert "PGS000001" in reply
+    assert "breast" in reply.lower() or "cancer" in reply.lower()
+    assert _NUMBER.search(reply), f"Expected a variant/size number in the answer: {reply}"
 
 
 def test_agent_lists_available_genomes(agent_settings: Settings) -> None:
-    """Agent can report which sample genomes are available."""
+    """A user asking what they can try gets the public genomes and download state."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "What sample genomes are available for PRS analysis? "
-        "List their names and whether they are already downloaded.",
+        "Which public genomes can I try PRS on here, and are they already downloaded?",
         agent_settings,
     )
 
     _require_tools(turn, "list_genomes")
-    lower = turn.content.lower()
-    assert "anton" in lower or "livia" in lower
+    reply = _require_answer(turn)
+    lower = reply.lower()
+    assert "anton" in lower
+    assert "livia" in lower
 
 
-def test_agent_describes_multi_genome_workflow(agent_settings: Settings) -> None:
-    """Agent names the list-based tools for a two-person comparison."""
+def test_agent_explains_two_person_comparison(agent_settings: Settings) -> None:
+    """A user can ask whether a two-person intelligence comparison is possible."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "How do I compare Anton and Livia on intelligence with this server? "
-        "Name the exact tools and arguments. Do not download or score anything — "
-        "just describe the workflow.",
+        "I have Anton and Livia's public genomes. Before we score anything: "
+        "can you compare their intelligence risk with this server, and what "
+        "do you need from me?",
         agent_settings,
     )
 
-    lower = turn.content.lower()
-    assert "samples" in lower
-    assert "result_paths" in lower
-    assert "compute_prs_by_trait" in lower
-    assert "compare_genomes" in lower
-    assert "build_prs_prompt" in lower
+    reply = _require_answer(turn, min_chars=120)
+    lower = reply.lower()
+    assert "anton" in lower and "livia" in lower
+    assert "intelligence" in lower or "cognitive" in lower
+    assert "sample" in lower or "vcf" in lower or "genome" in lower
 
 
 # ------------------------------------------------------------------
@@ -119,29 +140,17 @@ def test_agent_describes_multi_genome_workflow(agent_settings: Settings) -> None
 @pytest.mark.slow
 @pytest.mark.network
 def test_agent_compares_intelligence_and_thrombosis(agent_settings: Settings) -> None:
-    """Agent compares PRS between two people for two traits via the list APIs.
-
-    Downloads genomes if needed, scores each trait with
-    ``compute_prs_by_trait(samples=[...])``, then ``compare_genomes`` on
-    ``result_paths``. Subsequent runs reuse the cache.
-
-    Requires network access and may take 10+ minutes on first run (genome
-    downloads are ~800 MB total).
-    """
+    """A user comparison question is scored and answered for both people and traits."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "Compare Anton and Livia on intelligence and on deep vein thrombosis (DVT). "
-        "Download and normalize both genomes if needed. For each trait call "
-        "compute_prs_by_trait with samples=['Anton=<path>', 'Livia=<path>'] and "
-        "interpret=True — do not pass vcf_path. Then call compare_genomes on the "
-        "returned result_paths. Report the median in-scope percentile for each "
-        "person. Check trait directionality before saying who wins (higher "
-        "intelligence is favorable; higher DVT risk is not).",
+        "Compare Anton and Livia on intelligence and on deep vein thrombosis. "
+        "Who looks higher on each, and is higher good or bad?",
         agent_settings,
     )
 
     _require_tools(turn, "compute_prs_by_trait", "compare_genomes")
+    assert not _args_for(turn, "normalize_vcf")
     for args in _args_for(turn, "compute_prs_by_trait"):
         assert "samples" in args, f"compute_prs_by_trait must use samples: {args}"
         assert "vcf_path" not in args
@@ -150,74 +159,119 @@ def test_agent_compares_intelligence_and_thrombosis(agent_settings: Settings) ->
         paths = args.get("result_paths") or []
         assert isinstance(paths, list) and len(paths) >= 2
 
-    lower = turn.content.lower()
-    assert "anton" in lower, "Response should mention Anton"
-    assert "livia" in lower, "Response should mention Livia"
-    assert "intelligence" in lower or "cognitive" in lower, "Response should discuss intelligence"
-    assert "thrombosis" in lower or "dvt" in lower or "venous" in lower, (
-        "Response should discuss thrombosis/DVT"
-    )
+    reply = _require_answer(turn, min_chars=200)
+    lower = reply.lower()
+    assert "anton" in lower
+    assert "livia" in lower
+    assert "intelligence" in lower or "cognitive" in lower
+    assert "thrombosis" in lower or "dvt" in lower or "venous" in lower
+    assert "percentile" in lower or "median" in lower or _NUMBER.search(reply)
+    assert "risk" in lower or "favor" in lower or "higher" in lower
 
 
 @pytest.mark.slow
 @pytest.mark.network
 def test_agent_creates_trait_panel(agent_settings: Settings) -> None:
-    """Agent scores one genome via samples=[] and plots the returned result_paths."""
+    """A user asking for Anton's intelligence PRS gets a readable answer plus a report link."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "For Anton, compute a curated PRS report for intelligence. Download and "
-        "normalize the genome if required. Pass samples=['Anton=<path>'] to "
-        "compute_prs_by_trait (do not pass vcf_path). Then pass the returned "
-        "result_paths list to plot_trait_panel. Briefly describe the chart and "
-        "report the html_path so the user can open the just-prs HTML report.",
+        "What's Anton's genetic predisposition for intelligence? "
+        "I want the interactive report I can open.",
         agent_settings,
     )
 
-    _require_tools(turn, "compute_prs_by_trait", "plot_trait_panel")
+    _require_tools(turn, "compute_prs_by_trait")
+    assert not _args_for(turn, "normalize_vcf")
     for args in _args_for(turn, "compute_prs_by_trait"):
         assert "samples" in args
         assert "vcf_path" not in args
         assert isinstance(args["samples"], list) and args["samples"]
-    for args in _args_for(turn, "plot_trait_panel"):
-        assert "result_paths" in args
-        assert "result_path" not in args
-        assert isinstance(args["result_paths"], list) and args["result_paths"]
 
-    lower = turn.content.lower()
+    reply = _require_answer(turn, min_chars=160)
+    lower = reply.lower()
+    assert "anton" in lower
     assert "intelligence" in lower or "cognitive" in lower
-    assert "html" in lower
+    assert _REPORT_LINK.search(reply) or "html" in lower or "file://" in lower or "http" in lower, (
+        f"Expected a report the user can open: {reply}"
+    )
 
 
 @pytest.mark.slow
 @pytest.mark.network
 def test_agent_builds_prompt_and_overlay(agent_settings: Settings) -> None:
-    """Agent scores both genomes on one trait, then prompts and overlays them."""
+    """A user asking for a write-up and chart gets both people compared on intelligence."""
     _require_agent_key(agent_settings)
 
     turn = run_agent_turn(
-        "Score Anton and Livia together on intelligence. Download and normalize "
-        "if needed. Call compute_prs_by_trait once with "
-        "samples=['Anton=<path>', 'Livia=<path>'] and interpret=True. Then call "
-        "build_prs_prompt(result_paths=...) and plot_trait_panel(result_paths=...) "
-        "so both people appear on one chart. Summarize the comparison-first prompt "
-        "and confirm the overlay was created. Do not pass vcf_path or result_path.",
+        "Write a short comparison of Anton and Livia on intelligence "
+        "and put them on one chart I can open.",
         agent_settings,
     )
 
-    _require_tools(turn, "compute_prs_by_trait", "build_prs_prompt", "plot_trait_panel")
-    for args in _args_for(turn, "compute_prs_by_trait"):
-        assert isinstance(args.get("samples"), list) and len(args["samples"]) >= 2
+    _require_tools(turn, "compute_prs_by_trait")
+    scored = _args_for(turn, "compute_prs_by_trait")
+    assert scored, "Agent never scored the genomes"
+    two_person = [
+        args
+        for args in scored
+        if isinstance(args.get("samples"), list) and len(args["samples"]) >= 2
+    ]
+    assert two_person, f"Expected both genomes in samples; calls were {scored}"
+    for args in two_person:
         assert "vcf_path" not in args
-    for args in _args_for(turn, "build_prs_prompt"):
-        paths = args.get("result_paths") or []
-        assert isinstance(paths, list) and len(paths) >= 2
-    for args in _args_for(turn, "plot_trait_panel"):
-        paths = args.get("result_paths") or []
-        assert isinstance(paths, list) and len(paths) >= 2
-        assert "result_path" not in args
 
-    lower = turn.content.lower()
+    reply = _require_answer(turn, min_chars=200)
+    lower = reply.lower()
     assert "anton" in lower and "livia" in lower
     assert "intelligence" in lower or "cognitive" in lower
-    assert "html" in lower or "overlay" in lower or "panel" in lower
+    assert "percentile" in lower or "median" in lower or _NUMBER.search(reply)
+    assert _REPORT_LINK.search(reply) or "file://" in lower or "http" in lower, (
+        f"Expected a report the user can open: {reply}"
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.network
+def test_agent_compares_intelligence_via_stdio(agent_settings: Settings) -> None:
+    """Cursor-path: Agno talks stdio MCP and compares Anton vs Livia on intelligence."""
+    _require_agent_key(agent_settings)
+
+    turn = run_agent_turn_stdio(
+        "Compare Anton and Livia on intelligence. Who looks higher, and is higher good or bad?",
+        Settings(
+            isolate_native_scoring=True,
+            job_grace_seconds=0.0,
+            agent_timeout=600.0,
+        ),
+    )
+
+    _require_tools(turn, "compute_prs_by_trait", "prs_job_status", "compare_genomes")
+    assert not _args_for(turn, "normalize_vcf")
+    scored = _args_for(turn, "compute_prs_by_trait")
+    two_person = [
+        args
+        for args in scored
+        if isinstance(args.get("samples"), list) and len(args["samples"]) >= 2
+    ]
+    assert two_person, f"Expected both genomes in samples; calls were {scored}"
+    for args in two_person:
+        assert "vcf_path" not in args
+        assert "genotypes_path" not in args
+    for args in _args_for(turn, "prs_job_status"):
+        assert args.get("job_id"), f"prs_job_status needs a job_id: {args}"
+    for args in _args_for(turn, "compare_genomes"):
+        paths = args.get("result_paths") or []
+        assert isinstance(paths, list) and len(paths) >= 2, (
+            f"compare_genomes needs both result_paths: {args}"
+        )
+
+    reply = _require_answer(turn, min_chars=200)
+    lower = reply.lower()
+    assert "anton" in lower and "livia" in lower
+    assert "intelligence" in lower or "cognitive" in lower
+    assert "percentile" in lower or "median" in lower or _NUMBER.search(reply)
+    assert "higher" in lower or "favor" in lower or "good" in lower
+    assert _REPORT_LINK.search(reply) or "file://" in lower or "http" in lower, (
+        f"Expected a report the user can open: {reply}"
+    )

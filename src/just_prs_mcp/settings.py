@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Mode = Literal["essentials", "extended"]
@@ -41,6 +42,16 @@ class Settings(BaseSettings):
     cache_dir: str | None = None
     default_genome_build: str = "GRCh38"
     default_panel: str = "1000g"
+    # Multi-score tools transparently normalize raw VCF input once into a
+    # collision-safe, freshness-checked Parquet cache. Disable to stream VCFs.
+    auto_cache_vcf_for_batch: bool = True
+    # Run native VCF normalization and DuckDB/Polars multi-score work outside
+    # the MCP process. A child segfault becomes a failed tool result instead of
+    # a dead stdio connection.
+    isolate_native_scoring: bool = True
+    # How long a submitting tools/call waits for a fast job before returning
+    # a running PRSJob. Unit tests finish inside this window; real scoring does not.
+    job_grace_seconds: float = Field(default=2.0, ge=0.0)
 
     # DuckDB memory limit for batch PRS (e.g. "8GB"). None -> just-prs default.
     duckdb_memory_limit: str | None = None
@@ -65,5 +76,12 @@ class Settings(BaseSettings):
     agent_base_url: str | None = "https://openrouter.ai/api/v1"
     agent_timeout: float = 120.0
 
-    # Logging (stdlib logging -> stderr; stdout stays a clean JSON-RPC channel).
+    # Native Polars/DataFusion/DuckDB workloads are serialized by default.
+    # Long tools return a PRSJob and take this slot inside JobStore; remaining
+    # blocking native tools share the same semaphore.
+    max_concurrent_scoring_jobs: int = Field(default=1, ge=1)
+
+    # Logging (stdlib logging -> stderr + rotating file; stdout stays JSON-RPC).
     log_level: str = "INFO"
+    # None -> <cache>/logs/mcp.log. Set to "off" (or "-" / "none") to disable the file.
+    log_file: str | None = None

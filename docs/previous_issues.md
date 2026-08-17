@@ -7,7 +7,7 @@ upstream **just-prs library** change are tracked separately in
 mitigation, that mitigation is recorded below and the entry cross-links the
 upstream tracker.
 
-Ordered by finding number. Date of last sweep: 2026-07-23.
+Ordered by finding number. Date of last sweep: 2026-08-17.
 
 **2026-06-22 — `just-prs` 0.4.8 upstream landing.** The scoring-foundations library
 fixes for **F9** (percentile reliability metadata), **F10**, **F11**, and **F12** were
@@ -320,24 +320,120 @@ overwrote the Parquet even when the target already existed — re-normalizing an
 6.08 M variants on a second call. Now: if the target Parquet exists, it's reused and
 normalization is skipped, with `reused_cache=True` on the `NormalizeResult` and a "Reused
 cached …" message. A new `force=False` re-normalizes unconditionally. Custom filters
-(`pass_filters` / `min_depth` / `min_qual` / `sex`) always re-run, since the cached
-Parquet may not reflect them and the wrapper keeps no record of what produced it.
+(`pass_filters` / `min_depth` / `min_qual` / `sex`) use a filter-config-suffixed
+cache path, so they cannot poison the default unfiltered cache. Default cache reuse
+also requires a readable Parquet no older than its source VCF.
 `tools/compute.py` (`normalize_vcf`); `NormalizeResult.reused_cache` added in `models.py`.
 Verified by `test_normalize_vcf_idempotent`.
 
 ## F29 — `download_sample_genome` auto-normalizes by default *(resolved)*
 
 UX refinement off the F28 prod pass: a sample download used to return only a raw VCF
-(`auto_normalize=False`), forcing every caller through a second `normalize_vcf` round-trip
-before they could compute — wasted client/agent turns and tokens. The default is now
+(`auto_normalize=False`), encouraging callers to spend a second `normalize_vcf` round-trip
+even though compute accepts raw VCF input directly. The default is now
 `auto_normalize=True`, so a one-line `download_sample_genome(sample=...)` returns a
-compute-ready Parquet (`data["normalized_path"]`) in a single call; pass
+reusable Parquet (`data["normalized_path"]`) in a single call; pass
 `auto_normalize=False` for the raw VCF only. Safe to make default because both steps are
-idempotent (F25/F28) — a re-download of an already-staged sample is cheap. This applies
-only to the sample-download path; a user's own **local** VCF still needs an explicit
-`normalize_vcf` call (no download step to fold it into). `tools/compute.py`
+idempotent (F25/F28) — a re-download of an already-staged sample is cheap. A user's own
+**local** VCF never needs explicit normalization before scoring: pass it directly.
+`normalize_vcf` remains an optional optimization for repeated reuse/custom filters, and
+`list_genomes` exposes existing cached Parquets. `tools/compute.py`
 (`download_sample_genome`); AGENTS.md Quick-Play updated. Verified by
 `test_download_sample_genome_auto_normalizes_by_default`.
+
+## F30 — Raw VCF is first-class; agents no longer insert redundant normalization *(resolved)*
+
+All compute tools already accepted raw VCF input, but the module overview, tool
+descriptions, prompts, README, skill, and AGENTS guidance described normalization as a
+workflow prerequisite. Agents therefore spent an extra slow tool call before every score.
+Those contracts now explicitly say: pass `.vcf` / `.vcf.gz` directly; use
+`normalize_vcf` only for intentional repeated reuse or custom filters; consult
+`list_genomes` when a cached Parquet may already exist. Multi-score tools now
+transparently create/reuse the Parquet cache by default. Arbitrary local VCF cache
+names include a resolved-source-path hash, preventing unrelated same-basename
+files such as two different `mom.vcf` inputs from sharing an entry.
+
+## F31 — Trait HTML is a required user-facing link, but optional computation output *(resolved)*
+
+Trait tools now return `html_link` as the primary delivery field: an HTTP URL on network
+transports or a local `file://` URI on stdio. Tool descriptions, output schemas, prompts,
+the skill, and the result summary all require the agent to quote it as a Markdown link and
+tell the user to open the interactive report. Conversely, HTML generation is isolated from
+scoring: any visualization exception is returned as `html_error`; successful score JSONs
+remain available and the trait tool does not fail.
+
+## F32 — Timed-out scoring retries no longer overlap native workloads *(resolved)*
+
+A timed-out `tools/call` may continue after the client gives up. An agent retry could
+therefore overlap a still-running Polars/DataFusion/DuckDB batch in the same process. The
+server now serializes native genomic workloads by default
+(`PRS_MCP_MAX_CONCURRENT_SCORING_JOBS=1`) and rejects an identical in-flight request with
+instructions to wait. Multi-score native work additionally runs in a child process by
+default (`PRS_MCP_ISOLATE_NATIVE_SCORING=true`), so a DuckDB / Polars SIGSEGV fails that
+genome batch without taking down the MCP stdio/HTTP process.
+F32 is the overlap/containment guard. Worker-failure taxonomy and when a
+crashed batch is split live in **F35** — this finding does not claim every
+isolated-worker failure is solved. Ordinary per-PGS scoring and interpretation
+failures stay row-local, so one broken model does not invalidate the other
+models for the trait.
+
+Incident evidence (2026-08-16): `just-prs-mcp` PID 18871 received SIGSEGV while a
+106-score × 7-genome height call and a timed-out retry overlapped. Its truncated core
+contained 268 threads, so the exact crashing frame was unavailable. A simultaneous
+`just_prs.sample_scores.worker` core had its faulting frame in DuckDB
+`GroupedAggregateHashTable` / string hashing, confirming native database work—not a
+Python `ToolError`—was failing under the same host load. The earlier
+`PGS003724 / auto` HTML exception was separate and non-native; F31 isolates it.
+
+## F33 — Dropped experimental MCP Tasks (`task=True`) *(resolved)*
+
+`@mcp.tool(task=True)` and the `fastmcp[tasks]` / Docket extra were removed. Current
+clients (Cursor, Claude Code, Codex) treat long tools as blocking `tools/call` and do
+not reliably implement the experimental MCP Tasks protocol. Long work now stays an
+ordinary tool invocation with periodic `ctx.info` heartbeats, process isolation, and
+the F32 concurrency guard. Agents must not look for a task ID.
+
+## F34 — Cursor-friendly job+poll for long essentials tools *(resolved)*
+
+A 30s `ctx.info` heartbeat keeps stdio alive but does **not** reset Cursor's
+hard `tools/call` deadline. Height scoring was still heartbeating when Cursor
+returned `MCP error -32001` and retried, overlapping native work (F32).
+
+`compute_prs_by_trait`, `compute_prs_batch`, `normalize_vcf`, and
+`download_sample_genome` now return a `PRSJob` immediately. Agents poll
+`prs_job_status(job_id, wait_seconds=25)` until `done`/`failed`. Identical
+in-flight args reuse the same job. `JobStore` shares the F32 scoring
+semaphore. Cheap validation still raises `ToolError` in the request. Fast
+jobs finish inside `PRS_MCP_JOB_GRACE_SECONDS` (default 2s) so unit tests
+still see `status=done`. No MCP Tasks / `task=True`.
+
+## F35 — Observable native worker; AnyIO isolation no longer crash-storms *(resolved)*
+
+AnyIO `to_process.run_sync` re-executed the parent `__main__` (`just-prs-mcp
+stdio`) as a worker, discarded stderr to `/dev/null`, and collapsed every
+broken pipe into `BrokenWorkerProcess`. The wrapper then bisected every PGS
+ID — including worker-init and protocol failures — so Anton/Livia intelligence
+(`PGS001232` and siblings) failed in 1–2s in the isolated child while the same
+DuckDB batch succeeded in-process.
+
+`native_worker.py` now launches a one-shot `python -m just_prs_mcp.native_worker`
+process, writes a typed JSON result envelope atomically, and captures stderr
+into `<cache>/logs/mcp.log` (override `PRS_MCP_LOG_FILE`). Failures are
+classified as:
+
+- `exception` — structured Python error from the child
+- `protocol` — missing or malformed worker result
+- `signal` — native/abort exit
+- `timeout` — cancelled or timed out
+
+Only a confirmed `signal` scoring exit recursively splits the PGS batch.
+Other classes return one actionable error for the whole span. Isolated
+`PGS001232` on the cached Anton parquet now scores (~99% match). Regression
+coverage: `tests/test_dogfooding_fixes.py` (real subprocess success /
+exception / stderr / signal, crash bisection, stdio crash-survival). The
+weekly/manual acceptance path remains
+`test_agent_compares_intelligence_via_stdio`. F32 stays the overlap-
+prevention finding.
 
 ---
 
@@ -360,10 +456,11 @@ Upstream remainders (F19/F21 column slice; F27 per-individual distribution) are 
 - **Filter/rank params:** `min_match_rate`, `min_auroc`, `build`, `ancestry` drop rows
   before `top_n` trimming; drops are reported in `filter_summary` / `n_filtered`, never
   silent.
-- **`profile="curated"` (default) | `"all"`:** curated applies live criteria — no-toy
-  guard (<10 variants), has-performance-evidence, C_wt coverage floor (0.20), and
-  score-family dedup (best per `pgp_id`) — returning an interpreted shortlist; `all`
-  returns the raw panel. Criteria, not a hard-coded ID list (`_apply_curation`).
+- **`profile="all"` (default) | `"curated"`:** `all` returns the raw associated
+  panel. `curated` applies live criteria — no-toy guard (<10 variants),
+  has-performance-evidence, C_wt coverage floor (0.20), and score-family dedup
+  (best per `pgp_id`) — returning an interpreted shortlist. Criteria, not a
+  hard-coded ID list (`_apply_curation`).
 - **`interpret_prs_for_trait` MCP prompt** encodes the 5-stage recipe (resolve → confirm
   ancestry → curated by-trait → read concordance → caveats), so every client gets the
   methodology. The **`prs-trait-interpretation` skill**
